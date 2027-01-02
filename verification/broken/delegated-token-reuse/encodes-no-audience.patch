@@ -1,0 +1,13 @@
+Breaks: fed(*final(self)) == fed(*old(self)) + encoding(*delegation)
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -229,7 +229,7 @@
+         self.text(delegation.actor_token);
+         self.text(delegation.target_name);
+         self.variant(delegation.target_type);
+-        self.optional(delegation.audience);
++        self.optional(None);
+         self.list(&delegation.permissions);
+         self.optional(delegation.trust_domain);
+         self.tag(delegation.enforced_by);

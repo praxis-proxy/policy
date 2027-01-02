@@ -1,0 +1,16 @@
+Breaks: takes_headers(canonical, merged, owned)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -528,7 +528,10 @@
+     owned: Option<Guarded<HttpExtension>>,
+ ) -> Option<Arc<HttpExtension>> {
+     let Some(owned) = owned else {
+-        return canonical;
++        let canonical = canonical?;
++        let mut merged = (*canonical).clone();
++        merged.response_headers = HashMap::new();
++        return Some(Arc::new(merged));
+     };
+     let owned = owned.into_inner();
+ 

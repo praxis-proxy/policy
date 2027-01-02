@@ -1,0 +1,14 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1110,7 +1110,8 @@
+                 result_modified,
+                 payload,
+             )
+-            .await
++            .await;
++            EffectOutcome::Continue
+         },
+ 
+         Effect::Sequential(effects) => {

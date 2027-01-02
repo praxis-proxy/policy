@@ -1,0 +1,24 @@
+Breaks: a_scoped_list_route_does_not_outrank_an_unscoped_exact_route
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -1422,10 +1422,15 @@
+         // Keyed on the hook name too, so a route can install distinct
+         // handlers per phase.
+         let candidate = match matched {
+-            Some(matched) => annotation(
+-                &matched.name,
+-                matched.route.meta.as_ref().and_then(|m| m.scope.as_deref()),
+-            ),
++            Some(matched) => scope
++                .and_then(|scope| annotation(entity_name, Some(scope)))
++                .or_else(|| annotation(entity_name, None))
++                .or_else(|| {
++                    annotation(
++                        &matched.name,
++                        matched.route.meta.as_ref().and_then(|m| m.scope.as_deref()),
++                    )
++                }),
+             // No route matched, or routing is off, so no route can be
+             // outranked: the HTTP global handler or an annotation the host
+             // installed directly, by the request's own coordinates.

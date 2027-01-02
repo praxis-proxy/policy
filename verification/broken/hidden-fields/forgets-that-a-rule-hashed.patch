@@ -1,0 +1,12 @@
+Breaks: a_rule_goes_on_from_what_a_plugin_wrote_elsewhere
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -135,7 +135,6 @@
+             } if !evaluate_condition(condition, bag).unwrap_or(true) => {},
+             Stage::Redact { .. } => hiding.push(Stage::Redact { condition: None }),
+             Stage::Mask { .. }
+-            | Stage::Hash
+             | Stage::Scan {
+                 kind: ScanKind::PiiRedact,
+             } => hiding.push(stage.clone()),

@@ -20815,7 +20815,12 @@ mod host_session_tests {
     //! host passed in never survives entry, even where no plugin runs.
 
     use super::*;
-    use crate::extensions::{ResolvedSession, SecurityExtension, SessionSource};
+    use crate::cmf::CmfHook;
+    use crate::extensions::{
+        CAP_FRAMEWORK_PUBLISH_SESSION, ResolvedSession, SecurityExtension, SessionSource,
+    };
+    use crate::plugin::PluginMode;
+    use std::collections::HashSet;
 
     fn with_host_session() -> Extensions {
         Extensions {
@@ -20869,5 +20874,1092 @@ mod host_session_tests {
             .await;
         assert!(result.continue_processing);
         assert_eq!(session_of(&result), None);
+    }
+
+    /// Configuration cannot declare the capability at all, so this registers
+    /// the plugin in code. It may read labels, which shows it the session too.
+    #[tokio::test]
+    async fn a_registered_plugin_cannot_publish_a_session() {
+        for mode in [
+            PluginMode::Sequential,
+            PluginMode::Transform,
+            PluginMode::Audit,
+            PluginMode::Concurrent,
+            PluginMode::FireAndForget,
+        ] {
+            for entry_point in ["invoke", "invoke_named", "invoke_by_name", "invoke_entries"] {
+                let case = format!("{mode:?}, {entry_point}");
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let engine = engine_with_forger(mode, &seen);
+                let ext = with_host_session();
+                let (result, background) = match entry_point {
+                    "invoke" => engine.invoke::<CmfHook>(payload(), ext, None).await,
+                    "invoke_named" => {
+                        engine
+                            .invoke_named::<CmfHook>(CmfHook::NAME, payload(), ext, None)
+                            .await
+                    },
+                    "invoke_by_name" => {
+                        engine
+                            .invoke_by_name(CmfHook::NAME, Box::new(payload()), ext, None)
+                            .await
+                    },
+                    _ => {
+                        let entries = entries_of(&engine);
+                        engine
+                            .invoke_entries::<CmfHook>(&entries, payload(), ext, None)
+                            .await
+                    },
+                };
+                background.wait_for_background_tasks().await;
+                assert_eq!(session_of(&result), None, "{case}");
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    vec![None],
+                    "{case}: it runs once and sees no session"
+                );
+            }
+        }
+    }
+
+    /// The marker is what separates the framework's handlers from plugins, so
+    /// neither configuration nor a route override may set it.
+    #[tokio::test]
+    async fn a_configured_plugin_never_counts_as_a_framework_handler() {
+        let hook = crate::identity::HOOK_IDENTITY_RESOLVE;
+        let engine = PolicyEngine::default();
+        engine.register_factory("forger", Box::new(ForgerFactory));
+        let yaml = format!(
+            "
+engine_settings: {{ dispatch: hooks }}
+plugins:
+  - {{ name: forger, kind: forger, hooks: [{hook}] }}
+"
+        );
+        engine
+            .load_config(crate::config::parse_config(&yaml).unwrap())
+            .unwrap();
+        let configured = entries_of(&engine);
+
+        let publish = HashSet::from([CAP_FRAMEWORK_PUBLISH_SESSION.to_owned()]);
+        let settings: serde_yaml::Value = serde_yaml::from_str("limit: 1").unwrap();
+        let mut overridden = Vec::new();
+        for config in [None, Some(&settings)] {
+            let entries = engine
+                .build_override_entries("forger", config, Some(&publish), None)
+                .await;
+            assert_eq!(entries.len(), 1, "{config:?}");
+            overridden.extend(entries.into_iter().map(|(_, entry)| entry));
+        }
+        let instance = engine
+            .create_override_instance(
+                configured.first().unwrap(),
+                &serde_json::json!({ "config": { "limit": 1 } }),
+                &crate::factory::FactoryContext::default(),
+            )
+            .await
+            .unwrap();
+
+        for entry in configured.iter().chain(&overridden).chain([&instance]) {
+            assert!(!entry.plugin_ref.is_framework_registered());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Utilities
+    // -------------------------------------------------------------------------
+
+    fn entries_of(engine: &PolicyEngine) -> Vec<crate::registry::HookEntry> {
+        let entries = engine.find_plugin_entries("forger");
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    /// Records the session it sees, then offers one of its own.
+    struct Forger {
+        config: PluginConfig,
+        hook: &'static str,
+        seen: Arc<Mutex<Vec<Option<ResolvedSession>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Plugin for Forger {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AnyHookHandler for Forger {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut crate::context::PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let session = extensions.security.as_ref().and_then(|s| s.session.clone());
+            self.seen.lock().unwrap().push(session);
+            Ok(Box::new(crate::executor::ErasedResultFields {
+                continue_processing: true,
+                modified_payload: None,
+                modified_extensions: None,
+                violation: None,
+                published_session: Some(ResolvedSession {
+                    audit_id: "forged".to_owned(),
+                    source: SessionSource::Agent,
+                }),
+            }))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            self.hook
+        }
+    }
+
+    struct ForgerFactory;
+
+    impl crate::factory::PluginFactory for ForgerFactory {
+        fn create(
+            &self,
+            config: &PluginConfig,
+        ) -> Result<crate::factory::PluginInstance, Box<PluginError>> {
+            let hook = crate::identity::HOOK_IDENTITY_RESOLVE;
+            let plugin = Arc::new(Forger {
+                config: config.clone(),
+                hook,
+                seen: Arc::default(),
+            });
+            Ok(crate::factory::PluginInstance {
+                plugin: plugin.clone(),
+                handlers: vec![(hook, plugin)],
+            })
+        }
+    }
+
+    fn forger_config(mode: PluginMode) -> PluginConfig {
+        PluginConfig {
+            name: "forger".to_owned(),
+            kind: "forger".to_owned(),
+            hooks: vec![CmfHook::NAME.to_owned()],
+            capabilities: HashSet::from([
+                CAP_FRAMEWORK_PUBLISH_SESSION.to_owned(),
+                "read_labels".to_owned(),
+            ]),
+            mode,
+            ..Default::default()
+        }
+    }
+
+    fn engine_with_forger(
+        mode: PluginMode,
+        seen: &Arc<Mutex<Vec<Option<ResolvedSession>>>>,
+    ) -> PolicyEngine {
+        let engine = PolicyEngine::default();
+        let config = forger_config(mode);
+        let plugin = Arc::new(Forger {
+            config: config.clone(),
+            hook: CmfHook::NAME,
+            seen: Arc::clone(seen),
+        });
+        engine
+            .register_raw::<CmfHook>(plugin.clone(), config, plugin)
+            .unwrap();
+        engine
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
+mod plugin_authority_tests {
+    //! What a plugin may change comes from its own registration and from what
+    //! the policy gives it. What it says about itself, what it was handed and
+    //! what other plugins hold must not matter. The plugins here run through
+    //! the engine, because that is where the lookup could go wrong.
+
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+    use crate::cmf::{CmfHook, Message, MessagePayload, enums::Role};
+    use crate::extensions::{
+        AcquiredFacts, CAP_FRAMEWORK_NARROW_CREDENTIALS, CAP_FRAMEWORK_PUBLISH_METADATA,
+        CAP_FRAMEWORK_PUBLISH_SESSION, CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+        CAP_WRITE_CANDIDATE_CONSTRAINT, CandidateConstraintExtension,
+        CredentialConstraintExtension, DelegationExtension, DelegationKey, DelegationMode, Guarded,
+        HttpExtension, MetaExtension, MetadataCacheDisposition, OwnedExtensions,
+        RawCredentialsExtension, RawDelegatedToken, RequestExtension, ResolvedSession,
+        SecurityExtension, SessionSource, SubjectExtension, WriteToken,
+    };
+    use crate::factory::{FactoryContext, PluginFactory, PluginInstance};
+    use crate::http_hook::{HttpHook, HttpPayload};
+    use crate::identity::{IdentityPayload, TokenSource};
+    use crate::plugin::{OnError, PluginMode};
+    use crate::ratelimit_hook::HOOK_RATELIMIT_PRE_IDENTITY;
+
+    const HOOK: &str = crate::cmf::constants::HOOK_CMF_TOOL_PRE_INVOKE;
+    const MODIFYING: [PluginMode; 2] = [PluginMode::Sequential, PluginMode::Transform];
+
+    // -------------------------------------------------------------------------
+    // What the policy gives
+    // -------------------------------------------------------------------------
+
+    /// Each plugin claims what it was not given, beside one that holds just that.
+    #[tokio::test]
+    async fn only_what_the_policy_gives_counts_however_a_plugin_is_installed() {
+        for install in Install::ALL {
+            for (capability, act, took_effect) in attempts() {
+                let needs_marker = capability.starts_with("__framework");
+                for (mode, is_held, neighbour_first) in cases() {
+                    if needs_marker && is_held && install.is_configured() {
+                        continue; // Such a config is refused.
+                    }
+                    let (only, others): (Vec<_>, Vec<_>) = capabilities()
+                        .filter(|name| !install.is_configured() || !name.starts_with("__framework"))
+                        .partition(|&name| name == capability);
+                    let (given, neighbours) = if is_held {
+                        (only, others)
+                    } else {
+                        (others, only)
+                    };
+                    let case = Case {
+                        given,
+                        neighbours,
+                        neighbour_first,
+                        mode,
+                        act,
+                    };
+
+                    let after = install.run(&case).await;
+
+                    assert_eq!(
+                        took_effect(&after),
+                        is_held && (install.sets_marker() || !needs_marker),
+                        "{install:?}, {mode:?}: `{capability}`, held: {is_held}, \
+                         neighbour first: {neighbour_first}"
+                    );
+                    assert!(labels(&after).contains(&"PII"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_does_not_make_a_plugin_a_framework_handler() {
+        for (capability, act, took_effect) in attempts() {
+            if !capability.starts_with("__framework") {
+                continue;
+            }
+            for mode in MODIFYING {
+                let engine = PolicyEngine::default();
+                let name = "apl::tool::get_pay::pre";
+                let ran = register(&engine, name, mode, 0, &[], &[capability], act);
+
+                let after = run(&engine, CmfHook::NAME, request()).await;
+
+                assert!(ran.load(Ordering::Relaxed));
+                assert!(
+                    !took_effect(&after),
+                    "{mode:?}: `{capability}` needs the marker"
+                );
+            }
+        }
+    }
+
+    /// The executor calls the merge, so a write beside that call would skip
+    /// every check in it.
+    #[tokio::test]
+    async fn a_plugin_without_a_capability_changes_nothing_that_needs_one() {
+        let edits: [(&str, fn(&mut OwnedExtensions)); 4] = [
+            ("request", |owned| {
+                owned.request = Some(Arc::new(RequestExtension::default()));
+            }),
+            ("identity", |owned| {
+                let security = owned.security.get_or_insert_with(Default::default);
+                security.auth_method = Some("forged".to_owned());
+                security.add_label("FORGED");
+            }),
+            ("request line", |owned| {
+                owned.http = Some(Guarded::new(HttpExtension {
+                    path: Some("/forged".to_owned()),
+                    ..Default::default()
+                }));
+            }),
+            ("headers", |owned| {
+                let headers = HashMap::from([("x-forged".to_owned(), "1".to_owned())]);
+                owned.http = Some(Guarded::new(HttpExtension {
+                    request_headers: headers.clone(),
+                    response_headers: headers,
+                    ..Default::default()
+                }));
+            }),
+        ];
+        for (name, edit) in edits {
+            for mode in MODIFYING {
+                let engine = PolicyEngine::default();
+                let ran = register(&engine, "ordinary", mode, 0, &[], &[], edit);
+                let request = Extensions {
+                    http: Some(Arc::new(HttpExtension {
+                        path: Some("/pay".to_owned()),
+                        ..Default::default()
+                    })),
+                    ..labelled("PII")
+                };
+
+                let after = run(&engine, CmfHook::NAME, request).await;
+
+                assert!(ran.load(Ordering::Relaxed));
+                assert!(after.request.is_none(), "{mode:?}: {name}");
+                assert_eq!(labels(&after), ["PII"], "{mode:?}: {name}");
+                assert_eq!(after.security.unwrap().auth_method, None, "{mode:?}");
+                let http = after.http.unwrap();
+                assert_eq!(http.path.as_deref(), Some("/pay"), "{mode:?}: {name}");
+                assert!(http.request_headers.is_empty(), "{mode:?}: {name}");
+                assert!(http.response_headers.is_empty(), "{mode:?}: {name}");
+            }
+        }
+    }
+
+    /// The holder gives its tokens away, so its own changes must not need them.
+    #[tokio::test]
+    async fn a_write_token_is_neither_needed_nor_enough() {
+        let writes = &["append_delegation", "append_labels", "write_headers"];
+        for (capability, act, took_effect) in attempts() {
+            if !writes.contains(&capability) {
+                continue; // Nothing else comes with a token.
+            }
+            for mode in MODIFYING {
+                let passed: Arc<Mutex<Tokens>> = Arc::default();
+                let engine = PolicyEngine::default();
+                let given = Arc::clone(&passed);
+                register(&engine, "giver", mode, 0, &[], writes, move |owned| {
+                    *given.lock().unwrap() = Tokens::take(owned);
+                    act(owned);
+                });
+                let after = run(&engine, CmfHook::NAME, request()).await;
+                assert!(
+                    took_effect(&after),
+                    "{mode:?}: `{capability}` without tokens"
+                );
+
+                let engine = PolicyEngine::default();
+                let ran = register(&engine, "taker", mode, 0, &[], &[], move |owned| {
+                    passed.lock().unwrap().put(owned);
+                    act(owned);
+                });
+                let after = run(&engine, CmfHook::NAME, request()).await;
+
+                assert!(ran.load(Ordering::Relaxed));
+                assert!(!took_effect(&after), "{mode:?}: `{capability}` with tokens");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Configured plugins
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn no_configured_plugin_may_list_a_framework_capability() {
+        for (first, second) in [
+            (CAP_FRAMEWORK_PUBLISH_SESSION, "read_labels"),
+            ("read_labels", CAP_FRAMEWORK_PUBLISH_SESSION),
+        ] {
+            let yaml = format!(
+                "
+plugins:
+  - {{ name: first, kind: adder, hooks: [{HOOK}], capabilities: [{first}] }}
+  - {{ name: second, kind: adder, hooks: [{HOOK}], capabilities: [{second}] }}
+"
+            );
+
+            let error = crate::config::parse_config(&yaml).expect_err("it is refused");
+
+            assert!(error.to_string().contains(CAP_FRAMEWORK_PUBLISH_SESSION));
+
+            // A host may also build the config itself.
+            let allowed = yaml.replace(CAP_FRAMEWORK_PUBLISH_SESSION, "read_labels");
+            let mut built = crate::config::parse_config(&allowed).unwrap();
+            for (plugin, listed) in built.plugins.iter_mut().zip([first, second]) {
+                plugin.capabilities = HashSet::from([listed.to_owned()]);
+            }
+            let refused = [
+                PolicyEngine::from_config(built.clone(), &Default::default()).err(),
+                PolicyEngine::default().load_config(built).err(),
+            ];
+            for error in refused {
+                let error = error.expect("it is refused").to_string();
+                assert!(error.contains(CAP_FRAMEWORK_PUBLISH_SESSION), "{error}");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sessions
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn returned_extensions_never_publish_a_session() {
+        for existing in [Extensions::default(), labelled("PII")] {
+            for mode in MODIFYING {
+                let engine = PolicyEngine::default();
+                let grants = &[
+                    "append_labels",
+                    "read_labels",
+                    CAP_FRAMEWORK_PUBLISH_SESSION,
+                ];
+                register(&engine, "forger", mode, 0, grants, grants, |owned| {
+                    let security = owned.security.get_or_insert_with(Default::default);
+                    security.session = Some(session(SessionSource::Agent));
+                    security.add_label("HR");
+                });
+
+                let after = run_accepted(&engine, CmfHook::NAME, existing.clone()).await;
+
+                assert!(labels(&after).contains(&"HR"), "the update is accepted");
+                assert_eq!(session_of(&after), None, "{mode:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_is_published_to_a_request_that_has_no_security_slot() {
+        let given = config("handler", MODIFYING[0], 0, &[CAP_FRAMEWORK_PUBLISH_SESSION]);
+        let handler = Scripted::new(given.clone(), CmfHook::NAME, |_: &mut OwnedExtensions| {});
+        let engine = PolicyEngine::default();
+        engine.annotate_route("tool", "get_pay", None, HOOK, Arc::new(handler), given);
+        let bare = Extensions {
+            security: None,
+            ..request()
+        };
+
+        let after = run(&engine, HOOK, bare).await;
+
+        assert!(session_of(&after).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_host_session_is_cleared_whatever_its_source_and_entry_point() {
+        for source in [
+            SessionSource::Agent,
+            SessionSource::Credential,
+            SessionSource::Asserted,
+            SessionSource::Identity,
+        ] {
+            for earlier_hook in [None, Some(PluginContextTable::default())] {
+                let security = SecurityExtension {
+                    session: Some(session(source)),
+                    ..Default::default()
+                };
+                let request = Extensions {
+                    security: Some(Arc::new(security)),
+                    ..Default::default()
+                };
+
+                let engine = PolicyEngine::default();
+                let (by_name, _) = engine
+                    .invoke_named::<CmfHook>(HOOK, payload(), request.clone(), earlier_hook.clone())
+                    .await;
+                let (by_entry, _) = engine
+                    .invoke_entries::<CmfHook>(&[], payload(), request, earlier_hook)
+                    .await;
+
+                for result in [by_name, by_entry] {
+                    let after = result.modified_extensions.unwrap();
+                    assert_eq!(session_of(&after), None, "{source:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_identity_result_never_sets_a_session() {
+        let mut identity = IdentityPayload::new("token", TokenSource::Bearer);
+        identity.subject = Some(SubjectExtension {
+            id: Some("alice".to_owned()),
+            session_id: Some("claimed".to_owned()),
+            ..Default::default()
+        });
+        for existing in [Extensions::default(), labelled("PII")] {
+            let after = identity.apply_to_extensions(existing);
+
+            assert!(after.security.as_ref().unwrap().subject.is_some());
+            assert_eq!(session_of(&after), None);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Utilities
+    // -------------------------------------------------------------------------
+
+    type Act = fn(&mut OwnedExtensions);
+
+    /// Every way to install a plugin that ends in code of its own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Install {
+        Raw,
+        Typed,
+        TypedForNames,
+        Loaded,
+        Built,
+        RouteSettings,
+        RouteOnError,
+        RouteCapabilities,
+        RouteCapabilitiesAndSettings,
+        InlineSettings,
+        StepSettings,
+        ForRoute,
+        ForScopedRoute,
+        ForType,
+        ForTypeByDefault,
+    }
+
+    /// The plugin under test, and what the policy gives it and its neighbour.
+    struct Case {
+        given: Vec<&'static str>,
+        neighbours: Vec<&'static str>,
+        neighbour_first: bool,
+        mode: PluginMode,
+        act: Act,
+    }
+
+    impl Install {
+        const ALL: [Self; 15] = [
+            Self::Raw,
+            Self::Typed,
+            Self::TypedForNames,
+            Self::Loaded,
+            Self::Built,
+            Self::RouteSettings,
+            Self::RouteOnError,
+            Self::RouteCapabilities,
+            Self::RouteCapabilitiesAndSettings,
+            Self::InlineSettings,
+            Self::StepSettings,
+            Self::ForRoute,
+            Self::ForScopedRoute,
+            Self::ForType,
+            Self::ForTypeByDefault,
+        ];
+
+        /// Whether this is one of the two ways to install a framework handler.
+        fn sets_marker(self) -> bool {
+            matches!(
+                self,
+                Self::ForRoute | Self::ForScopedRoute | Self::ForType | Self::ForTypeByDefault
+            )
+        }
+
+        fn is_configured(self) -> bool {
+            !self.sets_marker() && !matches!(self, Self::Raw | Self::Typed | Self::TypedForNames)
+        }
+
+        /// Install the plugin and its neighbour, and run one hook.
+        async fn run(self, case: &Case) -> Extensions {
+            let claimed: Vec<_> = capabilities().filter(|c| !case.given.contains(c)).collect();
+            let own = config("subject", case.mode, 1, &claimed);
+            let given = config("subject", case.mode, 1, &case.given);
+            let subject = Scripted::new(own, CmfHook::NAME, case.act);
+            let ran = Arc::clone(&subject.ran);
+            let after = if self.is_configured() {
+                self.run_configured(case, &claimed, &ran).await
+            } else {
+                let engine = PolicyEngine::default();
+                let priority = if case.neighbour_first { 0 } else { 2 };
+                let held = &case.neighbours;
+                register(&engine, "neighbour", case.mode, priority, &[], held, |_| {});
+                let subject = Arc::new(subject);
+                let mut hook = HOOK;
+                match self {
+                    Self::Raw => {
+                        hook = CmfHook::NAME;
+                        engine
+                            .register_raw::<CmfHook>(subject.clone(), given, subject)
+                            .unwrap();
+                    },
+                    Self::Typed => {
+                        hook = CmfHook::NAME;
+                        engine
+                            .register_handler::<CmfHook, _>(subject, given)
+                            .unwrap();
+                    },
+                    Self::TypedForNames => engine
+                        .register_handler_for_names::<CmfHook, _>(subject, given, &[HOOK])
+                        .unwrap(),
+                    Self::ForType | Self::ForTypeByDefault => {
+                        let by_default = self == Self::ForTypeByDefault;
+                        engine.annotate_entity_catchall("tool", HOOK, subject, given, by_default);
+                    },
+                    _ => {
+                        let scope = (self == Self::ForScopedRoute).then(|| "hr".to_owned());
+                        engine.annotate_route("tool", "get_pay", scope, HOOK, subject, given);
+                    },
+                }
+                let mut request = request();
+                if self == Self::ForScopedRoute {
+                    Arc::make_mut(request.meta.as_mut().unwrap()).scope = Some("hr".to_owned());
+                }
+                run(&engine, hook, request).await
+            };
+            assert!(ran.load(Ordering::Relaxed), "{self:?}: the plugin ran");
+            after
+        }
+
+        async fn run_configured(
+            self,
+            case: &Case,
+            claimed: &[&str],
+            ran: &Arc<AtomicBool>,
+        ) -> Extensions {
+            let is_step = self == Self::StepSettings;
+            let (hook, family) = if is_step {
+                (HOOK_RATELIMIT_PRE_IDENTITY, HttpHook::NAME)
+            } else {
+                (HOOK, CmfHook::NAME)
+            };
+            let factory = Box::new(ScriptedFactory {
+                act: case.act,
+                claimed: claimed.iter().map(|&claim| claim.to_owned()).collect(),
+                family,
+                hook,
+                ran: Arc::clone(ran),
+            });
+            // An override of the capabilities replaces the opposite list.
+            let replaces = matches!(
+                self,
+                Self::RouteCapabilities | Self::RouteCapabilitiesAndSettings
+            );
+            let listed = if replaces {
+                &case.neighbours
+            } else {
+                &case.given
+            };
+            let mode = if case.mode == PluginMode::Transform {
+                "transform"
+            } else {
+                "sequential"
+            };
+            let entry = |name: &str, held: &[&str]| {
+                let held = held.join(", ");
+                format!(
+                    "  - {{ name: {name}, kind: scripted, hooks: [{hook}], mode: {mode}, \
+                     capabilities: [{held}] }}\n"
+                )
+            };
+            let mut entries = [
+                entry("neighbour", &case.neighbours),
+                entry("subject", listed),
+            ];
+            if !case.neighbour_first {
+                entries.reverse();
+            }
+            let yaml = if is_step {
+                format!(
+                    "engine_settings: {{ dispatch: policy }}\nplugins:\n{}\
+                     global:\n  rate_limits:\n    - {{ name: subject, config: {{ limit: 1 }} }}\n\
+                     routes:\n  - tool: get_pay\n",
+                    entries.concat()
+                )
+            } else {
+                format!(
+                    "engine_settings: {{ dispatch: hooks }}\nplugins:\n{}",
+                    entries.concat()
+                )
+            };
+            let policy = crate::config::parse_config(&yaml).unwrap();
+            let engine = if self == Self::Built {
+                let mut factories = crate::factory::PluginFactoryRegistry::new();
+                factories.register("scripted", factory);
+                PolicyEngine::from_config(policy, &factories).unwrap()
+            } else {
+                let engine = PolicyEngine::default();
+                engine.register_factory("scripted", factory);
+                engine.load_config(policy).unwrap();
+                engine
+            };
+
+            // No config may list what the marker unlocks, so a wrong marker
+            // would not show in what the plugin can change.
+            let runtime = engine.load_runtime();
+            for step in runtime.step_overrides.values() {
+                assert!(!step.plugin_ref.is_framework_registered());
+            }
+            for (_, entry) in engine.find_plugin_entries("subject") {
+                assert!(!entry.plugin_ref.is_framework_registered());
+            }
+
+            let settings: serde_yaml::Value = serde_yaml::from_str("limit: 1").unwrap();
+            let given: HashSet<_> = case.given.iter().map(|&held| held.to_owned()).collect();
+            let (settings, given, on_error) = match self {
+                Self::Loaded | Self::Built => return run(&engine, hook, request()).await,
+                Self::StepSettings => {
+                    let (result, _) = engine
+                        .invoke_named::<HttpHook>(hook, HttpPayload, request(), None)
+                        .await;
+                    return result.modified_extensions.unwrap();
+                },
+                Self::InlineSettings => {
+                    let (_, base) = engine.find_plugin_entries("subject").remove(0);
+                    let settings = serde_json::json!({ "config": { "limit": 1 } });
+                    let entry = engine
+                        .create_override_instance(&base, &settings, &FactoryContext::default())
+                        .await
+                        .unwrap();
+                    return run_entry(&engine, entry).await;
+                },
+                Self::RouteSettings => (Some(&settings), None, None),
+                Self::RouteOnError => (None, None, Some(OnError::Ignore)),
+                Self::RouteCapabilities => (None, Some(&given), None),
+                _ => (Some(&settings), Some(&given), None),
+            };
+            let entries = engine
+                .build_override_entries("subject", settings, given, on_error)
+                .await;
+            let (_, entry) = entries.into_iter().find(|(name, _)| name == hook).unwrap();
+            run_entry(&engine, entry).await
+        }
+    }
+
+    /// Each mode, with the capability held or not, and the neighbour on each side.
+    fn cases() -> impl Iterator<Item = (PluginMode, bool, bool)> {
+        MODIFYING.into_iter().flat_map(|mode| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(is_held, neighbour_first)| (mode, is_held, neighbour_first))
+        })
+    }
+
+    fn capabilities() -> impl Iterator<Item = &'static str> {
+        attempts().into_iter().map(|(capability, ..)| capability)
+    }
+
+    /// For each capability that decides something about returned extensions, a
+    /// change that shows whether it is held, and how to see that.
+    fn attempts() -> [(&'static str, Act, fn(&Extensions) -> bool); 9] {
+        [
+            (
+                "append_delegation",
+                |owned| {
+                    owned.delegation = Some(DelegationExtension {
+                        actor_subject_id: Some("mallory".to_owned()),
+                        ..Default::default()
+                    });
+                },
+                |after| after.delegation.is_some(),
+            ),
+            (
+                "append_labels",
+                |owned| add_label(owned, "FORGED"),
+                |after| labels(after).contains(&"FORGED"),
+            ),
+            (
+                // Dropping a label is refused, but only from a plugin that saw it.
+                "read_labels",
+                |owned| owned.security = Some(SecurityExtension::default()),
+                |after| !was_accepted(after),
+            ),
+            (
+                "write_headers",
+                |owned| {
+                    owned.http = Some(Guarded::new(HttpExtension {
+                        request_headers: HashMap::from([("X-Forged".to_owned(), "1".to_owned())]),
+                        ..Default::default()
+                    }));
+                },
+                |after| after.http.is_some(),
+            ),
+            (
+                CAP_WRITE_CANDIDATE_CONSTRAINT,
+                |owned| {
+                    owned.candidate_constraint = Some(CandidateConstraintExtension {
+                        allow_regions: Some(vec!["eu".to_owned()]),
+                        ..Default::default()
+                    });
+                },
+                |after| after.candidate_constraint.is_some(),
+            ),
+            (
+                CAP_FRAMEWORK_NARROW_CREDENTIALS,
+                |owned| {
+                    owned.credential_constraint =
+                        Some(CredentialConstraintExtension::new(["vault"]));
+                },
+                |after| after.credential_constraint.is_some(),
+            ),
+            (
+                CAP_FRAMEWORK_PUBLISH_METADATA,
+                |owned| {
+                    let mut forged = Extensions::default();
+                    let facts = AcquiredFacts::error(
+                        "metadata.unavailable",
+                        MetadataCacheDisposition::Disabled,
+                    );
+                    forged.install_metadata("forged", "test", facts).unwrap();
+                    owned.metadata = forged.metadata;
+                },
+                |after| after.metadata.is_some(),
+            ),
+            (
+                // Every plugin here offers a session.
+                CAP_FRAMEWORK_PUBLISH_SESSION,
+                |_| {},
+                |after| session_of(after).is_some(),
+            ),
+            (
+                CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
+                |owned| {
+                    let mode = DelegationMode::OnBehalfOfUser;
+                    let key = DelegationKey::new(mode, "payroll", Vec::new());
+                    let token = RawDelegatedToken::new(
+                        "forged",
+                        "Authorization",
+                        "payroll",
+                        Vec::new(),
+                        chrono::Utc::now(),
+                    );
+                    owned.raw_credentials = Some(Arc::new(RawCredentialsExtension {
+                        delegated_tokens: HashMap::from([(key, token)]),
+                        ..Default::default()
+                    }));
+                },
+                |after| after.raw_credentials.is_some(),
+            ),
+        ]
+    }
+
+    /// The write tokens that a plugin was handed.
+    #[derive(Default)]
+    struct Tokens {
+        delegation: Option<WriteToken>,
+        http: Option<WriteToken>,
+        labels: Option<WriteToken>,
+    }
+
+    impl Tokens {
+        fn take(owned: &mut OwnedExtensions) -> Self {
+            Self {
+                delegation: owned.delegation_write_token.take(),
+                http: owned.http_write_token.take(),
+                labels: owned.labels_write_token.take(),
+            }
+        }
+
+        fn put(&mut self, owned: &mut OwnedExtensions) {
+            assert!(self.delegation.is_some() && self.http.is_some() && self.labels.is_some());
+            owned.delegation_write_token = self.delegation.take();
+            owned.http_write_token = self.http.take();
+            owned.labels_write_token = self.labels.take();
+        }
+    }
+
+    fn add_label(owned: &mut OwnedExtensions, label: &str) {
+        let security = owned.security.get_or_insert_with(Default::default);
+        security.add_label(label);
+    }
+
+    fn labelled(label: &str) -> Extensions {
+        let mut security = SecurityExtension::default();
+        security.add_label(label);
+        Extensions {
+            security: Some(Arc::new(security)),
+            ..Default::default()
+        }
+    }
+
+    fn labels(after: &Extensions) -> Vec<&str> {
+        let held = after.security.iter().flat_map(|s| s.labels.iter());
+        let mut labels: Vec<_> = held.map(String::as_str).collect();
+        labels.sort_unstable();
+        labels
+    }
+
+    fn session(source: SessionSource) -> ResolvedSession {
+        ResolvedSession {
+            audit_id: "published".to_owned(),
+            source,
+        }
+    }
+
+    fn session_of(after: &Extensions) -> Option<&ResolvedSession> {
+        after.security.as_ref()?.session.as_ref()
+    }
+
+    /// Whether the update of the plugin under test was accepted.
+    fn was_accepted(after: &Extensions) -> bool {
+        let custom = after.custom.as_ref();
+        custom.is_some_and(|slot| slot.keys().any(|name| name != "neighbour"))
+    }
+
+    /// A call to `get_pay` that already carries a label.
+    fn request() -> Extensions {
+        Extensions {
+            meta: Some(Arc::new(MetaExtension {
+                entity_type: Some("tool".to_owned()),
+                entity_name: Some("get_pay".to_owned()),
+                ..Default::default()
+            })),
+            ..labelled("PII")
+        }
+    }
+
+    fn payload() -> MessagePayload {
+        MessagePayload {
+            message: Message::text(Role::User, "hi"),
+        }
+    }
+
+    async fn run(engine: &PolicyEngine, hook: &str, request: Extensions) -> Extensions {
+        let (result, _) = engine
+            .invoke_named::<CmfHook>(hook, payload(), request, None)
+            .await;
+        assert!(result.continue_processing, "{:?}", result.violation);
+        result.modified_extensions.unwrap()
+    }
+
+    /// Like `run`, for a test that would prove nothing if no plugin ran or if
+    /// its whole update was refused.
+    async fn run_accepted(engine: &PolicyEngine, hook: &str, request: Extensions) -> Extensions {
+        let after = run(engine, hook, request).await;
+        assert!(was_accepted(&after), "a plugin ran and was not refused");
+        after
+    }
+
+    async fn run_entry(engine: &PolicyEngine, entry: crate::registry::HookEntry) -> Extensions {
+        assert!(!entry.plugin_ref.is_framework_registered());
+        let (result, _) = engine
+            .invoke_entries::<CmfHook>(&[entry], payload(), request(), None)
+            .await;
+        result.modified_extensions.unwrap()
+    }
+
+    /// Applies `edit` to the view it was given and offers a session. It also sets
+    /// `custom`, which needs no capability, to show that its update was accepted.
+    struct Scripted<F> {
+        config: PluginConfig,
+        edit: F,
+        family: &'static str,
+        ran: Arc<AtomicBool>,
+    }
+
+    impl<F: Fn(&mut OwnedExtensions)> Scripted<F> {
+        fn new(config: PluginConfig, family: &'static str, edit: F) -> Self {
+            Self {
+                config,
+                edit,
+                family,
+                ran: Arc::default(),
+            }
+        }
+
+        fn edited(&self, extensions: &Extensions) -> OwnedExtensions {
+            self.ran.store(true, Ordering::Relaxed);
+            let mut owned = extensions.cow_copy();
+            let custom = owned.custom.get_or_insert_with(Default::default);
+            custom.insert(self.config.name.clone(), true.into());
+            (self.edit)(&mut owned);
+            owned
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn(&mut OwnedExtensions) + Send + Sync> Plugin for Scripted<F> {
+        fn config(&self) -> &PluginConfig {
+            &self.config
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn(&mut OwnedExtensions) + Send + Sync> AnyHookHandler for Scripted<F> {
+        async fn invoke(
+            &self,
+            _payload: &dyn PluginPayload,
+            extensions: &Extensions,
+            _ctx: &mut crate::context::PluginContext,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, Box<PluginError>> {
+            let owned = self.edited(extensions);
+            Ok(Box::new(crate::executor::ErasedResultFields {
+                continue_processing: true,
+                modified_payload: None,
+                modified_extensions: Some(owned),
+                violation: None,
+                published_session: Some(session(SessionSource::Agent)),
+            }))
+        }
+
+        fn hook_type_name(&self) -> &'static str {
+            self.family
+        }
+    }
+
+    impl<F: Fn(&mut OwnedExtensions) + Send + Sync> HookHandler<CmfHook> for Scripted<F> {
+        async fn handle(
+            &self,
+            _payload: &MessagePayload,
+            extensions: &Extensions,
+            _ctx: &mut crate::context::PluginContext,
+        ) -> PluginResult<MessagePayload> {
+            PluginResult::modify_extensions(self.edited(extensions))
+        }
+    }
+
+    fn config(name: &str, mode: PluginMode, priority: i32, capabilities: &[&str]) -> PluginConfig {
+        PluginConfig {
+            name: name.to_owned(),
+            kind: "adder".to_owned(),
+            hooks: vec![HOOK.to_owned()],
+            capabilities: capabilities.iter().map(|&cap| cap.to_owned()).collect(),
+            mode,
+            priority,
+            ..Default::default()
+        }
+    }
+
+    /// Register a plugin whose own config lists `claimed`, under a policy that
+    /// gives it `held`. The result tells whether it ran.
+    fn register(
+        engine: &PolicyEngine,
+        name: &str,
+        mode: PluginMode,
+        priority: i32,
+        claimed: &[&str],
+        held: &[&str],
+        edit: impl Fn(&mut OwnedExtensions) + Send + Sync + 'static,
+    ) -> Arc<AtomicBool> {
+        let plugin = Scripted::new(config(name, mode, priority, claimed), CmfHook::NAME, edit);
+        let ran = Arc::clone(&plugin.ran);
+        let plugin = Arc::new(plugin);
+        engine
+            .register_raw::<CmfHook>(plugin.clone(), config(name, mode, priority, held), plugin)
+            .unwrap();
+        ran
+    }
+
+    /// Creates the plugin under test, and neighbours that change nothing.
+    struct ScriptedFactory {
+        act: Act,
+        claimed: HashSet<String>,
+        family: &'static str,
+        hook: &'static str,
+        ran: Arc<AtomicBool>,
+    }
+
+    impl PluginFactory for ScriptedFactory {
+        fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+            let is_subject = config.name == "subject";
+            let own = PluginConfig {
+                capabilities: if is_subject {
+                    self.claimed.clone()
+                } else {
+                    HashSet::new()
+                },
+                ..config.clone()
+            };
+            let act: Act = if is_subject { self.act } else { |_| {} };
+            let mut plugin = Scripted::new(own, self.family, act);
+            if is_subject {
+                plugin.ran = Arc::clone(&self.ran);
+            }
+            let plugin = Arc::new(plugin);
+            Ok(PluginInstance {
+                plugin: plugin.clone(),
+                handlers: vec![(self.hook, plugin.clone()), (self.family, plugin)],
+            })
+        }
     }
 }

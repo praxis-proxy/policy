@@ -1,0 +1,13 @@
+Breaks: an_added_part_of_the_preferred_kind_is_read_instead
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -262,7 +262,7 @@
+         let now = now.key.as_ref()?;
+         let kind = now.kind();
+         match &self.key {
+-            Some(key) if kind == preferred && key.kind() != preferred => {
++            Some(key) if kind == preferred && key.kind() == ReplacedPart::Text => {
+                 Some(if key.names_the_same(now) {
+                     Ok(kind)
+                 } else {

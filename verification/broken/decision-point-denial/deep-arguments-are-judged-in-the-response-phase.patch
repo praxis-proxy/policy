@@ -1,0 +1,15 @@
+Breaks: tool_route_too_deep_args_deny_before_the_pdp
+
+--- a/crates/ppe-apl-runtime/src/route_handler.rs
++++ b/crates/ppe-apl-runtime/src/route_handler.rs
+@@ -559,7 +559,9 @@
+                     .llm_request
+                     .as_ref()
+                     .and_then(|request| request.body_shared().map(Arc::clone)),
+-                (self.structured_args && args_value.is_object())
++                (self.structured_args
++                    && matches!(self.phase, Phase::Pre)
++                    && args_value.is_object())
+                     .then(|| Arc::new(args_value.clone())),
+             );
+             let (metadata, cedar_metadata, provenance) =

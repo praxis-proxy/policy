@@ -1,0 +1,16 @@
+Breaks: fed(*final(self)) == fed(*old(self)) + limits(*value)
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -185,10 +185,7 @@
+         self.list(&value.actions);
+         match value.ttl_seconds {
+             None => self.tag(0),
+-            Some(ttl) => {
+-                self.tag(1);
+-                self.bytes(&plumbing::number(ttl));
+-            },
++            Some(_) => self.tag(1),
+         }
+         #[cfg(verus)]
+         proof! { a_sum_can_be_regrouped(); }

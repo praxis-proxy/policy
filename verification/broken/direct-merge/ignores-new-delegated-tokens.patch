@@ -1,0 +1,14 @@
+Breaks: adds_tokens(
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -487,7 +487,8 @@
+             holds(final(self).custom, owned.custom),
+     ))]
+     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
+-        let grants = update::granted_by_tokens(&owned);
++        let mut grants = update::granted_by_tokens(&owned);
++        grants.add_delegated_tokens = false;
+         update::merge(self, owned, grants);
+     }
+ }

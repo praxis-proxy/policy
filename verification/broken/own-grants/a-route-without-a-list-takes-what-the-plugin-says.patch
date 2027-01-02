@@ -1,0 +1,14 @@
+Breaks: a_plugins_own_claim_does_not_count_on_any_route
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -328,7 +328,8 @@
+ 
+     let override_block = route.plugin_overrides.get(name);
+     let config_override = override_block.and_then(|override_| override_.config.as_ref());
+-    let capabilities = capabilities_override(route, name);
++    let capabilities = capabilities_override(route, name)
++        .or_else(|| engine.get_plugin(name).map(|plugin| plugin.plugin().config().capabilities.clone()));
+     let on_error_override = override_block
+         .and_then(|override_| override_.on_error.as_deref())
+         .and_then(parse_on_error);

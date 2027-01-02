@@ -1,0 +1,17 @@
+Breaks: a_resolver_turned_off_while_a_request_waits_denies
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -406,7 +406,11 @@
+     entries: &[crate::registry::HookEntry],
+     result: &PipelineResult,
+ ) -> Option<crate::error::PluginViolation> {
+-    if !listed || result.is_denied() || !result.decision_log.left_one_out() {
++    if !listed
++        || result.is_denied()
++        || !result.decision_log.left_one_out()
++        || !StructuralList::is_rate_limits(hook_name)
++    {
+         return None;
+     }
+     Some(if StructuralList::is_rate_limits(hook_name) {

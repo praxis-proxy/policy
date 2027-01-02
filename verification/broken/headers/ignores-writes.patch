@@ -1,0 +1,13 @@
+Breaks: takes_headers(
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -503,7 +503,7 @@
+ ))]
+ fn merge(current: &mut Extensions, owned: OwnedExtensions, grants: Grants) {
+     if grants.write_headers {
+-        current.http = merge_http(current.http.take(), owned.http);
++        let _ = merge_http(current.http.clone(), owned.http);
+     }
+     if grants.append_labels {
+         current.security = merge_labels(current.security.take(), owned.security);

@@ -1,0 +1,50 @@
+Breaks: same_ungranted_slots(
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -53,6 +53,10 @@
+ ///
+ #[derive(Debug, Default, Serialize, Deserialize)]
+ pub struct Extensions {
++    /// A new slot that no rule names.
++    #[serde(skip)]
++    pub added_later: Option<Arc<String>>,
++
+     /// Execution environment and request tracing (immutable).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub request: Option<Arc<RequestExtension>>,
+@@ -206,6 +210,7 @@
+     /// the effect slot are not carried; see each field's docs for why.
+     fn clone(&self) -> Self {
+         Self {
++            added_later: self.added_later.clone(),
+             request: self.request.clone(),
+             agent: self.agent.clone(),
+             http: self.http.clone(),
+@@ -332,6 +337,7 @@
+     /// ```
+     pub fn cow_copy(&self) -> OwnedExtensions {
+         OwnedExtensions {
++            added_later: self.added_later.clone(),
+             // Immutable — same Arc pointers
+             request: self.request.clone(),
+             agent: self.agent.clone(),
+@@ -549,6 +555,8 @@
+ /// before building `PipelineResult`.
+ #[derive(Debug)]
+ pub struct OwnedExtensions {
++    /// A new slot that no rule names.
++    pub added_later: Option<Arc<String>>,
+     // Immutable — same Arc pointers as original
+     /// Request environment and tracing identifiers.
+     pub request: Option<Arc<RequestExtension>>,
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -475,6 +475,7 @@
+     // only slot in that position, which is why it must not be able to drag
+     // a gated slot along with it.
+     current.custom = owned.custom.map(Arc::new);
++    current.added_later = owned.added_later;
+     current.raw_credentials = merge_raw_credentials(
+         current.raw_credentials.take(),
+         owned.raw_credentials,

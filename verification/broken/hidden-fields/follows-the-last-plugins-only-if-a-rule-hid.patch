@@ -1,0 +1,27 @@
+Breaks: what_a_rule_checked_is_checked_again_after_a_later_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -245,6 +245,11 @@
+         }
+     }
+ 
++    /// Whether no rule hides.
++    pub(super) fn hides_nothing(&self) -> bool {
++        self.0.iter().all(|rule| rule.stages.is_empty())
++    }
++
+     /// Whether no rule has found a value to hide or check.
+     pub(super) fn is_empty(&self) -> bool {
+         self.0.is_empty()
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -679,7 +679,7 @@
+             None => return Ok(false),
+         },
+     };
+-    if !modified && hidden.is_empty() {
++    if !modified && hidden.hides_nothing() {
+         return Ok(false);
+     }
+     hidden

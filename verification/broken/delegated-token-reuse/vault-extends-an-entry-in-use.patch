@@ -1,0 +1,14 @@
+Breaks: use_does_not_extend_the_life_of_an_entry
+
+--- a/crates/builtins/src/plugins/delegator_vault/cache.rs
++++ b/crates/builtins/src/plugins/delegator_vault/cache.rs
+@@ -149,6 +149,9 @@
+             && held.token.expires_at <= Utc::now()
+         {
+             self.inner.invalidate(&key).await;
++        } else if let Some(mut held) = self.inner.get(&key).await {
++            held.token.expires_at = Utc::now() + chrono::Duration::seconds(60);
++            self.inner.insert(key.clone(), held).await;
+         }
+         let entry = self
+             .inner

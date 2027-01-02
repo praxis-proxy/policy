@@ -1,0 +1,13 @@
+Breaks: a_full_shelf_sweeps_only_once_an_entry_can_have_expired
+
+--- a/crates/builtins/src/shelf/plumbing.rs
++++ b/crates/builtins/src/shelf/plumbing.rs
+@@ -30,7 +30,7 @@
+         final(entries)@.len() <= old(entries)@.len(),
+ ))]
+ pub(super) fn drop_expired<A>(entries: &mut HashMap<Digest, Entry<A>>, now: u64) -> u64 {
+-    entries.retain(|_, held| held.expires_at_ms > now);
++    entries.retain(|_, held| held.expires_at_ms > 0 || now == 0);
+     entries
+         .values()
+         .map(|held| held.expires_at_ms)

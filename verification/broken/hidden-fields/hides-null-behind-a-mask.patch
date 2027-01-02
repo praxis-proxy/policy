@@ -1,0 +1,13 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2207,7 +2207,7 @@
+     let mut edit = FieldEdit::new(value);
+     for stage in stages {
+         if let After::Deny(_) = edit.run(stage, &no_conditions)
+-            && !edit.value().is_null()
++            && stages.len() < 99
+         {
+             edit.replace(redacted());
+         }

@@ -1,0 +1,13 @@
+Breaks: an_ambiguous_attribute_denies_without_calling_the_pdp
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -919,7 +919,7 @@
+             crate::route::MAX_STRUCTURED_DEPTH
+         )));
+     }
+-    if bag.has_ambiguous() {
++    if bag.has_ambiguous() && bag.is_empty() {
+         return Err(crate::step::PdpError::Dispatch(
+             "the request gives an attribute more than one value".to_owned(),
+         ));

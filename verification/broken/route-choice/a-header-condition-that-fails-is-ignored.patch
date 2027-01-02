@@ -1,0 +1,13 @@
+Breaks: a_route_with_header_conditions_fits_when_all_of_them_hold
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -45,7 +45,7 @@
+         let selector = route.http.as_ref()?;
+         let headers = selector.header_matchers();
+         let fit = http_fit(selector, query.path, query.method)?;
+-        if !http_header_matchers_match(headers, query.headers) {
++        if headers.is_none() && !http_header_matchers_match(headers, query.headers) {
+             return None;
+         }
+         let exact = |matcher: &&HttpHeaderMatcher| matches!(matcher, HttpHeaderMatcher::Exact(_));

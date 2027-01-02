@@ -1,0 +1,22 @@
+Breaks: no_kind_mode_or_hook_lets_a_plugin_publish_a_session
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -152,7 +152,16 @@
+         },
+         _ => Ok(false),
+     };
+-    if grants.publish_session {
++    if grants.publish_session
++        || plugin
++            .capabilities()
++            .contains(crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION)
++            && plugin
++                .trusted_config()
++                .hooks
++                .iter()
++                .any(|hook| hook == crate::identity::HOOK_IDENTITY_RESOLVE)
++    {
+         current.0.security = publish_session(current.0.security.take(), returned.session);
+     }
+     result

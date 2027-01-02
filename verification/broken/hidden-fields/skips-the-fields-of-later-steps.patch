@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2006,7 +2006,7 @@
+             rule_source: fallback_source.to_owned(),
+         });
+     };
+-    if phase != of_phase {
++    if phase != of_phase || phase == DispatchPhase::Post {
+         return EffectOutcome::Continue;
+     }
+     let pipeline = Pipeline {

@@ -1,0 +1,12 @@
+Breaks: result is None <==> is_for(said, wanted),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -181,6 +181,7 @@
+         return Some(Misfit::Time);
+     }
+     match said.token_hash {
++        None => {},
+         Some(hash) if hash == wanted.token_hash => {},
+         _ => return Some(Misfit::Token),
+     }

@@ -1,0 +1,13 @@
+Breaks: is_the_choice(exclusive, answers@, result)
+
+--- a/crates/ppe-core/src/identity/conditional/choice.rs
++++ b/crates/ppe-core/src/identity/conditional/choice.rs
+@@ -84,7 +84,7 @@
+                 fallback = Some(next);
+                 break;
+             },
+-            Answer::Holds if !exclusive => return Choice::Run(next),
++            Answer::Holds if !exclusive => return Choice::Run(0),
+             Answer::Holds => {
+                 #[cfg(verus)]
+                 proof! { one_more_held(held@, next); }

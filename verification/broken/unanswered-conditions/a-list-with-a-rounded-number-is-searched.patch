@@ -1,0 +1,13 @@
+Breaks: a_list_with_a_number_that_may_be_rounded_denies_the_request
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -404,7 +404,7 @@
+ /// Whether the list at `key` was not kept, or holds a number that may have been
+ /// rounded, so that what it holds is not known.
+ fn is_unsearchable(key: &str, list: &AttributeValue, bag: &AttributeBag) -> bool {
+-    matches!(list, AttributeValue::NonScalar) || bag.is_rounded_list(key)
++    matches!(list, AttributeValue::NonScalar) || (key.is_empty() && bag.is_rounded_list(key))
+ }
+ 
+ /// `value` as a list keeps it, or `None` if it has no exact form there. A list

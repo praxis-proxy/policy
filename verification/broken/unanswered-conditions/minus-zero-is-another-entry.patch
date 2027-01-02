@@ -1,0 +1,13 @@
+Breaks: a_value_that_cannot_be_looked_up_in_a_path_denies_the_request
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -315,7 +315,7 @@
+         AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
+         // Adding zero turns `-0`, which would look for an entry `-0`, into `0`.
+         AttributeValue::Float(f) if f.abs() < TWO_TO_THE_53 => {
+-            Some(Cow::Owned((f + 0.0).to_string()))
++            Some(Cow::Owned(f.to_string()))
+         },
+         AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
+     }

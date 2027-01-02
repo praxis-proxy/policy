@@ -1,0 +1,19 @@
+Breaks: an_omitted_empty_value_stays_hidden_when_a_part_is_added
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -822,12 +822,12 @@
+             let read = |identity| fields_for_identity(&*payload, phase, self.projection, identity);
+             let part = added_part(&*payload, phase, self.projection, identity);
+             // An edit in what the rules read so far would be lost.
+-            let edited = added == AddedPart::Refuse || !writes.is_empty();
++            let edited = !writes.is_empty();
+             match part {
+                 Some(Err(names_another)) if added != AddedPart::Later => {
+                     return Err(denial(names_another));
+                 },
+-                Some(Ok((part, error))) if added == AddedPart::Read && !edited => {
++                Some(Ok((part, error))) if added != AddedPart::Later && !edited => {
+                     let fields = read(&part).map_err(denial)?;
+                     let mut slots = self.added(phase).iter();
+                     let slot = slots.find(|slot| slot.get().is_none());

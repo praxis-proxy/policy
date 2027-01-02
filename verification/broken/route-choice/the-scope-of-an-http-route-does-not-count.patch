@@ -1,0 +1,13 @@
+Breaks: an_http_route_with_a_scope_fits_only_that_scope
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -50,7 +50,7 @@
+         }
+         let exact = |matcher: &&HttpHeaderMatcher| matches!(matcher, HttpHeaderMatcher::Exact(_));
+         let fit = Fit {
+-            scoped,
++            scoped: false,
+             headers: headers.map_or(0, BTreeMap::len),
+             exact_headers: headers.map_or(0, |matchers| matchers.values().filter(exact).count()),
+             ..fit

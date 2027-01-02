@@ -1,0 +1,20 @@
+Breaks: routes_that_share_a_plugin_do_not_share_its_capabilities
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -142,7 +142,14 @@
+     plugin: &PluginRef,
+     may_modify: bool,
+ ) -> Result<bool, Rejection> {
+-    let grants = Grants::of(plugin);
++    static KEPT: std::sync::Mutex<Option<std::collections::HashMap<String, Grants>>> =
++        std::sync::Mutex::new(None);
++    let grants = *KEPT
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++        .get_or_insert_default()
++        .entry(plugin.name().to_owned())
++        .or_insert_with(|| Grants::of(plugin));
+     let result = match returned.extensions {
+         Some(extensions) if may_modify && returned.allows => {
+             match apply(&mut current.0, extensions, grants) {

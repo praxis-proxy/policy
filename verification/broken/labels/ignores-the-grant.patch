@@ -1,0 +1,13 @@
+Breaks: !grants.append_labels ==> final(current).security == old(current).security
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -329,7 +329,7 @@
+     if grants.write_headers {
+         current.http = merge_http(current.http.take(), owned.http);
+     }
+-    if grants.append_labels {
++    if grants.append_labels || !grants.read_labels {
+         current.security = merge_labels(current.security.take(), owned.security);
+     }
+     if grants.write_candidate_constraint {

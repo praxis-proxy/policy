@@ -1,0 +1,13 @@
+Breaks: ==> final(self).entries@[key].expires_at_ms == ends_at(now, lifetime_ms)
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -121,7 +121,7 @@
+                 return;
+             }
+         }
+-        let expires_at_ms = now.saturating_add(lifetime_ms);
++        let expires_at_ms = now.saturating_add(lifetime_ms).saturating_add(1000);
+         if expires_at_ms < self.soonest_expiry_ms {
+             self.soonest_expiry_ms = expires_at_ms;
+         }

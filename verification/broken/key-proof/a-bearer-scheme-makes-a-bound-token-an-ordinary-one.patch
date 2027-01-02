@@ -1,0 +1,15 @@
+Breaks: result is Nothing <==> !(scheme is Dpop) && (!checks || (bound is No && !requires_bound)),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -118,9 +118,7 @@
+         (Bound::No, AuthScheme::Dpop) => Demand::Refused(Refusal::NothingToProve),
+         (Bound::No, _) if requires_bound => Demand::Refused(Refusal::Unbound),
+         (Bound::No, _) => Demand::Nothing,
+-        (Bound::ToKey(_), AuthScheme::Bearer | AuthScheme::Unspecified) => {
+-            Demand::Refused(Refusal::WrongScheme)
+-        },
++        (Bound::ToKey(_), AuthScheme::Bearer | AuthScheme::Unspecified) => Demand::Nothing,
+         (Bound::ToKey(thumbprint), _) => Demand::Proof(thumbprint),
+     }
+ }

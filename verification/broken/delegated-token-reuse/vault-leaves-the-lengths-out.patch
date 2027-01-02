@@ -1,0 +1,15 @@
+Breaks: only_the_same_read_has_the_same_key
+
+--- a/crates/builtins/src/plugins/delegator_vault/cache.rs
++++ b/crates/builtins/src/plugins/delegator_vault/cache.rs
+@@ -123,9 +123,7 @@
+             }
+         }
+         format!(
+-            "{tag}:{}:{resolved_path}:{}:{audience}:{hex}",
+-            resolved_path.len(),
+-            audience.len()
++            "{tag}:{resolved_path}:{audience}:{hex}"
+         )
+     }
+ 

@@ -1,0 +1,13 @@
+Breaks: an_entity_type_that_global_does_not_cover_is_denied
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -231,7 +231,7 @@
+         ENTITY_HTTP,
+     ]
+     .contains(&entity_type);
+-    !is_known
++    false && !is_known
+         && declares_a_policy(config, snapshot)
+         && !snapshot.route_annotations.keys().any(|key| {
+             key.entity_type == entity_type

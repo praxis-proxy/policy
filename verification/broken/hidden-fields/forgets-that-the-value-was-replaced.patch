@@ -1,0 +1,12 @@
+Breaks: final(self).replaced,
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -79,7 +79,6 @@
+     ))]
+     pub(super) fn replace(&mut self, value: Value) {
+         self.value = value;
+-        self.replaced = true;
+     }
+ 
+     /// Run `stage`, except for a plugin, which the caller asks.

@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -590,7 +590,7 @@
+         key_binding: subject.key_binding.clone(),
+         session_id: subject.session_id.clone(),
+         // Capability-gated sub-fields
+-        roles: if capabilities.contains(&cap_str(Capability::ReadRoles)) {
++        roles: if has_any_subject_capability(capabilities) {
+             subject.roles.clone()
+         } else {
+             HashSet::new()

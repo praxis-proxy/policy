@@ -1,0 +1,13 @@
+Breaks: after is Next ==> leaves(*stage, *bag, old(self).value, final(self).value)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -101,7 +101,7 @@
+                     let masked = mask(&characters(original), *keep_last);
+                     self.replace(string(text_from(&masked)));
+                 },
+-                None => return After::Deny(not_text(&self.value)),
++                None => {},
+             },
+             Stage::Redact { condition: None }
+             | Stage::Scan {

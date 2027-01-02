@@ -1,0 +1,13 @@
+Breaks: grants == grants_of(*plugin)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -101,7 +101,7 @@
+             grants == grants_of(*plugin),
+     ))]
+     pub(crate) fn of(plugin: &PluginRef) -> Self {
+-        granted(plugin.is_framework_registered(), plugin.capabilities())
++        granted(true, plugin.capabilities())
+     }
+ }
+ 

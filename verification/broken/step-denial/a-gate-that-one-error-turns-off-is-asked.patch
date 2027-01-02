@@ -1,0 +1,13 @@
+Breaks: a_gate_registered_again_that_cannot_refuse_denies
+
+--- a/crates/ppe-core/src/loaded_plugins.rs
++++ b/crates/ppe-core/src/loaded_plugins.rs
+@@ -182,7 +182,7 @@
+     // `disable`, one error also ends the refusals that `ignore` keeps.
+     let weaker = declared.mode.can_block()
+         && registered.on_error != declared.on_error
+-        && (declared.on_error == OnError::Fail || registered.on_error == OnError::Disable);
++        && declared.on_error == OnError::Fail;
+     weaker.then(|| {
+         format!(
+             "runs with `on_error: {}`, and the configuration declares `{}`",

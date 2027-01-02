@@ -1,0 +1,13 @@
+Breaks: serve_window_uses_the_floor_for_short_lifetimes
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
+@@ -275,7 +275,7 @@
+             f64::from(jitter_byte) / 255.0 * whole_seconds(self.staleness.jitter_seconds)
+         };
+ 
+-        let margin = fractional.max(floor) + jitter;
++        let margin = fractional.min(floor) + jitter;
+         let window = secs - margin;
+         if window <= 0.0 {
+             return None;

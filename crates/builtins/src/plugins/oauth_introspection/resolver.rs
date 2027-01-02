@@ -711,12 +711,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_answer_carrying_act_denies() {
-        let body = json!({ "active": true, "client_id": "agent-7", "act": { "sub": "x" } });
+    async fn an_answer_carrying_act_denies_a_client_and_a_workload() {
+        for role in ["client", "caller_workload"] {
+            let mut body = json!({
+                "active": true, "client_id": "agent-7", "sub": "spiffe://corp.example/agent-7",
+            });
+            let direct = resolve_opaque(json!({ "role": role }), &body, bearer_opaque()).await;
+            assert!(direct.continue_processing, "{role} without act");
 
-        let result = resolve_opaque(json!({ "role": "client" }), &body, bearer_opaque()).await;
+            body["act"] = json!({ "sub": "x" });
+            let result = resolve_opaque(json!({ "role": role }), &body, bearer_opaque()).await;
+            assert_eq!(denied(&result), "auth.mapping_failed", "{role}");
+        }
+    }
 
-        assert_eq!(denied(&result), "auth.mapping_failed");
+    #[tokio::test]
+    async fn the_chain_starts_from_the_mapped_subject_id() {
+        let body = json!({
+            "active": true, "sub": "u-17", "email": "alice@corp.example",
+            "act": { "sub": "agent-a" },
+        });
+        let record_map = json!({ "record_map": { "subject": { "id": "email" } } });
+        let plugin = resolver(record_map, json!({}));
+
+        let result = resolve(&plugin, &bearer_opaque(), &answering(&body)).await;
+
+        let identity = resolved(&result);
+        let chain = identity.delegation.as_ref().expect("a chain");
+        assert_eq!(
+            chain.origin_subject_id.as_deref(),
+            Some("alice@corp.example")
+        );
+        assert_eq!(
+            identity.subject.as_ref().and_then(|s| s.id.as_ref()),
+            chain.origin_subject_id.as_ref()
+        );
     }
 
     #[tokio::test]

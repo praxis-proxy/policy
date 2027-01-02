@@ -1,0 +1,14 @@
+Breaks: holds(final(self).custom, owned.custom)
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -491,6 +491,9 @@
+             holds(final(self).custom, owned.custom),
+     ))]
+     pub fn merge_owned(&mut self, owned: OwnedExtensions) {
++        if !self.validate_immutable_slots(&owned) {
++            return;
++        }
+         let grants = update::granted_by_tokens(&owned);
+         update::merge(self, owned, grants);
+     }

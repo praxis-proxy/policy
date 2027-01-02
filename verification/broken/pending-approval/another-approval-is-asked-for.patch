@@ -1,0 +1,16 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -660,6 +660,11 @@
+                 // carry the bundle out. Decision stays Allow — the host
+                 // gates on `pending` being set, not on a deny.
+                 pending = Some(bundle);
++                for later in effects {
++                    if let Effect::Elicit(step) = later {
++                        let _ = elicitations.dispatch(step, &step.from).await;
++                    }
++                }
+                 break;
+             },
+         }

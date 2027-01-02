@@ -1,0 +1,21 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1323,6 +1323,7 @@
+                         Ok(mut erased) => {
+                             // Every change to the extensions, whatever the
+                             // handler decided, goes through this call.
++                            let changes = erased.modified_extensions.is_some();
+                             let returned = Returned {
+                                 allows: erased.continue_processing,
+                                 extensions: erased.modified_extensions.take(),
+@@ -1331,7 +1332,7 @@
+                             let settled =
+                                 update::settle(extensions, returned, &entry.plugin_ref, can_modify);
+ 
+-                            let denies = !erased.continue_processing;
++                            let denies = !erased.continue_processing && !changes;
+                             if denies && rule(Ending::Denied, on_error, can_block) == Ruling::Halt {
+                                 // A blocking result always halts; synthesize a violation
+                                 // when the plugin did not provide one.

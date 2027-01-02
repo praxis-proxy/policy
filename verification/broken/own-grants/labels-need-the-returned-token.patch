@@ -1,0 +1,16 @@
+Breaks: a_write_token_is_neither_needed_nor_enough
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -142,7 +142,10 @@
+     plugin: &PluginRef,
+     may_modify: bool,
+ ) -> Result<bool, Rejection> {
+-    let grants = Grants::of(plugin);
++    let mut grants = Grants::of(plugin);
++    if let Some(extensions) = &returned.extensions {
++        grants.append_labels &= extensions.labels_write_token.is_some();
++    }
+     let result = match returned.extensions {
+         Some(extensions) if may_modify && returned.allows => {
+             match apply(&mut current.0, extensions, grants) {

@@ -1,0 +1,13 @@
+Breaks: apply_layer_plugin_overrides_more_specific_wins
+
+--- a/crates/ppe-apl-core/src/rules/layering/plumbing.rs
++++ b/crates/ppe-apl-core/src/rules/layering/plumbing.rs
+@@ -40,5 +40,7 @@
+     overrides: &mut HashMap<String, PluginOverride>,
+     newer: HashMap<String, PluginOverride>,
+ ) {
+-    overrides.extend(newer);
++    for (plugin, own) in newer {
++        overrides.entry(plugin).or_insert(own);
++    }
+ }

@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -482,7 +482,7 @@
+             Default::default()
+         },
+         // Carries no credential, so every reader of the slot keeps it.
+-        delegation_unmet: raw.delegation_unmet,
++        delegation_unmet: false,
+     }
+ }
+ 

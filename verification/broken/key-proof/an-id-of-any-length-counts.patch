@@ -1,0 +1,13 @@
+Breaks: result is None <==> is_for(said, wanted),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -184,7 +184,7 @@
+         Some(hash) if hash == wanted.token_hash => {},
+         _ => return Some(Misfit::Token),
+     }
+-    if said.id.is_empty() || said.id.len() > MAX_JTI_LEN {
++    if said.id.is_empty() {
+         return Some(Misfit::Id);
+     }
+     None

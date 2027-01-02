@@ -1,0 +1,20 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -516,7 +516,14 @@
+     let labels_policy = slot_policy(SlotName::SecurityLabels);
+     let read_labels = has_read_access(&labels_policy, capabilities);
+     if read_labels {
+-        filtered.labels = security.labels.clone();
++        filtered.labels = super::MonotonicSet::from_set(
++            security
++                .labels
++                .iter()
++                .filter(|label| !label.starts_with("__"))
++                .cloned()
++                .collect(),
++        );
+     }
+ 
+     // The resolved session is audit metadata: an opaque id and its tier,

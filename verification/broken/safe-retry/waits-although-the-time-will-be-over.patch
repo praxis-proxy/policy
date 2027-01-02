@@ -1,0 +1,13 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -324,7 +324,7 @@
+ 
+         let delay = policy.backoff_after(attempt);
+         if let Some(limit) = deadline
+-            && delay >= limit.saturating_duration_since(Instant::now())
++            && delay > policy.max_backoff.saturating_add(limit.saturating_duration_since(Instant::now()))
+         {
+             return Err((HttpTransportError::Timeout, attempt));
+         }

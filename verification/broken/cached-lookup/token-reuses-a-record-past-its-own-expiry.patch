@@ -1,0 +1,13 @@
+Breaks: a_key_that_is_renewed_while_cached_keeps_working
+
+--- a/crates/builtins/src/token_lookup/cache.rs
++++ b/crates/builtins/src/token_lookup/cache.rs
+@@ -238,7 +238,7 @@
+                 if let Ok(mut hits) = self.hits.write() {
+                     let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
+                     let ttl_end = after(asked, ttl_ms);
+-                    let until = record.expires_at.map_or(ttl_end, |end| end.min(ttl_end));
++                    let until = record.expires_at.map_or(ttl_end, |end| end.max(ttl_end));
+                     hits.put(
+                         self.config.max_entries,
+                         key,

@@ -1,0 +1,18 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -275,9 +275,12 @@
+ 
+         let final_attempt = attempt.saturating_add(1) >= policy.max_attempts;
+         let mut attempt_req = if final_attempt {
+-            let Some(request) = original_req.take() else {
++            let Some(mut request) = original_req.take() else {
+                 return Err((HttpTransportError::Timeout, attempt));
+             };
++            if attempt > 0 {
++                request.body.clear();
++            }
+             request
+         } else {
+             let Some(request) = original_req.as_ref() else {

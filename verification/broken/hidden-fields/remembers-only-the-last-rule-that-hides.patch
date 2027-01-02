@@ -1,0 +1,12 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -241,6 +241,7 @@
+     /// Remember a rule that has run, if it hid or checked a value.
+     pub(super) fn add(&mut self, rule: HidingRule) {
+         if !rule.places.is_empty() {
++            self.0.clear();
+             self.0.push(rule);
+         }
+     }

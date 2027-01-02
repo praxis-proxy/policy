@@ -627,6 +627,7 @@ impl fmt::Display for PluginMode {
 /// Independent of [`PluginMode`] — any mode can use any error behavior.
 /// Controls whether plugin failures halt the pipeline, are logged and
 /// skipped, or cause the plugin to be auto-disabled.
+#[cfg_attr(verus, vstd::prelude::verus_verify(external_derive))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]

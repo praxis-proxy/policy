@@ -1,0 +1,13 @@
+Breaks: a_proof_for_another_method_url_time_or_token_is_denied
+
+--- a/crates/builtins/src/plugins/identity_jwt/dpop.rs
++++ b/crates/builtins/src/plugins/identity_jwt/dpop.rs
+@@ -529,7 +529,7 @@
+             method: &claims.htm,
+             url: said_url.as_deref(),
+             issued_at: claims.iat,
+-            token_hash: claims.ath.as_deref(),
++            token_hash: claims.ath.as_deref().map(|_| ath.as_str()),
+             id: &claims.jti,
+         };
+         let wanted = Wanted {

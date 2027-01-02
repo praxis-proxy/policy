@@ -1,0 +1,13 @@
+Breaks: result is None <==> is_for(said, wanted),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -168,7 +168,7 @@
+         result is None <==> is_for(said, wanted),
+ ))]
+ pub(crate) fn misfit(said: Statement<'_>, wanted: Wanted<'_>) -> Option<Misfit> {
+-    if said.method != wanted.method {
++    if said.method.is_empty() || wanted.method.is_empty() {
+         return Some(Misfit::Method);
+     }
+     match said.url {

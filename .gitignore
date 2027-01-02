@@ -26,8 +26,12 @@
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
+# The dispatch checker is not in the workspace, so Cargo builds it in place when run there
+/verification/dispatch-checker/target/
+
 # Misc
 /.sketchpad
+__pycache__/
 
 # macOS Finder metadata, created in any directory it browses
 .DS_Store

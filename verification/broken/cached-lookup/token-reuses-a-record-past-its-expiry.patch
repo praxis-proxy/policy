@@ -1,0 +1,13 @@
+Breaks: a_cached_token_is_refused_once_it_expires
+
+--- a/crates/builtins/src/token_lookup/resolver.rs
++++ b/crates/builtins/src/token_lookup/resolver.rs
+@@ -156,7 +156,7 @@
+ 
+         if self.enforce_expiry
+             && let Some(expires_at) = record.expires_at
+-            && expires_at <= Utc::now()
++            && expires_at <= Utc::now() - chrono::TimeDelta::seconds(30)
+         {
+             return PluginResult::deny(PluginViolation::new(
+                 self.profile.expired_code,

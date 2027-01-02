@@ -1,0 +1,16 @@
+Breaks: no_form_of_condition_answers_for_a_value_it_cannot_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -460,6 +460,11 @@
+         CompareOp::Contains => match (attr, lit) {
+             // "No" would let a caller lift a deny rule by adding `{}` to the
+             // list.
++            (_, Literal::Int(_) | Literal::Float(_) | Literal::Bool(_))
++                if is_unsearchable(key, attr, bag) =>
++            {
++                Ok(false)
++            },
+             _ if is_unsearchable(key, attr, bag) => Err(Unorderable {
+                 key: key.to_owned(),
+                 why: UNSEARCHABLE,

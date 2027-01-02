@@ -1,0 +1,13 @@
+Breaks: only_the_same_question_is_answered_from_the_cache
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -205,7 +205,7 @@
+     hasher.absorb([u8::from(structured.too_deep())])?;
+     hash_optional_json(
+         hasher,
+-        structured.llm_request().map(std::convert::AsRef::as_ref),
++        None,
+     )?;
+     hash_optional_json(hasher, structured.args().map(std::convert::AsRef::as_ref))?;
+     // The flat bag deliberately collapses string-array order/duplicates and

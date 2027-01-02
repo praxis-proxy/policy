@@ -1,0 +1,15 @@
+Breaks: test_clone_drops_write_tokens
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -231,8 +231,8 @@
+             check_persistent_ratelimit: false,
+             effect_log: crate::effect::EffectLogSlot::default(),
+             http_write_token: None,
+-            labels_write_token: None,
+-            delegation_write_token: None,
++            labels_write_token: self.cow_copy().labels_write_token,
++            delegation_write_token: self.cow_copy().delegation_write_token,
+         }
+     }
+ }

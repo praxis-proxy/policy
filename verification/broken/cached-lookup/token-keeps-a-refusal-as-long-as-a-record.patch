@@ -1,0 +1,13 @@
+Breaks: a_refusal_outlives_only_its_own_shorter_ttl
+
+--- a/crates/builtins/src/token_lookup/cache.rs
++++ b/crates/builtins/src/token_lookup/cache.rs
+@@ -222,7 +222,7 @@
+         if let Some(record) = self.reusable(&self.hits, &key) {
+             return Ok(Some(record));
+         }
+-        let negative_ttl_ms = self.config.negative_ttl_secs.saturating_mul(1000);
++        let negative_ttl_ms = self.config.negative_ttl_secs.saturating_mul(60_000);
+         if negative_ttl_ms > 0
+             && let Some(refused) = self.reusable(&self.misses, &key)
+         {

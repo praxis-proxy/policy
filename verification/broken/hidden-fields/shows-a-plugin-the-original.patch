@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2206,7 +2206,7 @@
+         // sees, so it's left alone deliberately.
+         let invocation = PluginInvocation::Field {
+             name: field_name,
+-            value: edit.value(),
++            value: if edit.value().is_null() { edit.value() } else { value },
+             phase,
+         };
+         let reason = match plugins

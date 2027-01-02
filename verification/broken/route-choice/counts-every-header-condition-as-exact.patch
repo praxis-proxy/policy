@@ -1,0 +1,13 @@
+Breaks: a_route_with_header_conditions_fits_when_all_of_them_hold
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -52,7 +52,7 @@
+         let fit = Fit {
+             scoped,
+             headers: headers.map_or(0, BTreeMap::len),
+-            exact_headers: headers.map_or(0, |matchers| matchers.values().filter(exact).count()),
++            exact_headers: headers.map_or(0, |matchers| matchers.values().filter(|m| exact(m) || matches!(m, HttpHeaderMatcher::Regex(_))).count()),
+             ..fit
+         };
+         return Some((fit, matched_http_name(selector, query.path)?));

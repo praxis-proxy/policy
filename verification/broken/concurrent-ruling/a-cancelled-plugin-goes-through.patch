@@ -1,0 +1,14 @@
+Breaks: halting is None ==>
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -117,7 +117,8 @@
+         }
+         index += 1;
+     }
+-    cancelled
++    let _ = cancelled;
++    None
+ }
+ 
+ #[cfg(test)]

@@ -33,6 +33,9 @@ use crate::error::PluginError;
 use crate::identity::credential::single_header_ci;
 use crate::plugin::PluginConfig;
 
+mod layers;
+mod route_choice;
+
 /// Top-level PPE configuration.
 ///
 /// Parsed from a single YAML file. Plugin scoping is controlled by
@@ -3789,54 +3792,6 @@ const SELECTOR_KEYS: &[&str] = &[
     ENTITY_HTTP,
 ];
 
-/// Specificity scores for route matching.
-const SPECIFICITY_EXACT_NAME: usize = 1000;
-const SPECIFICITY_NAME_LIST: usize = 500;
-const SPECIFICITY_GLOB: usize = 300;
-const SPECIFICITY_WILDCARD: usize = 0;
-
-/// Specificity for an `http:` selector. An `http:` route only ever competes
-/// with other `http:` routes, so paths order on their own scale and the name
-/// buckets above are left alone.
-///
-/// An exact path outranks every prefix, however long, and among prefixes the
-/// longer one wins. The per-character weight sits above the scope and `method:`
-/// bonuses so prefix length decides before any tiebreaker does.
-const SPECIFICITY_EXACT_PATH: usize = usize::MAX / 2;
-const SPECIFICITY_PATH_PREFIX_STEP: usize = 1000;
-
-/// The bonus a one-method `method:` narrowing adds to whatever the path scored,
-/// and the ceiling of the whole method bonus. Each further method the selector
-/// names gives one back, so the narrower of two selectors on one path wins.
-///
-/// It sits below the per-character prefix weight, so it breaks a tie within one
-/// path without reordering two different paths, and below
-/// [`SPECIFICITY_SCOPE_MATCH`], so a scoped route keeps winning its own scope.
-const SPECIFICITY_METHOD_NARROWED: usize = 50;
-
-/// The bonus a route scores for declaring the request's scope. Above the whole
-/// method bonus, so a scoped broad route wins its own scope against a
-/// method-narrowed global one on the same path.
-const SPECIFICITY_SCOPE_MATCH: usize = 100;
-
-/// Score a single entity matcher (tool / resource / prompt / llm) against
-/// a request entity name, returning the specificity bucket if it matches
-/// or `None` if it doesn't (or the matcher is absent). Replaces four
-/// copy-pasted match arms in the entity resolver.
-fn score_entity_match(matcher: Option<&StringOrList>, entity_name: &str) -> Option<usize> {
-    let matcher = matcher?;
-    if !matcher.matches(entity_name) {
-        return None;
-    }
-    let score = match matcher {
-        StringOrList::Single(p) if p.as_str() == "*" => SPECIFICITY_WILDCARD,
-        StringOrList::Single(p) if p.as_str().contains(['*', '?']) => SPECIFICITY_GLOB,
-        StringOrList::List(_) => SPECIFICITY_NAME_LIST,
-        StringOrList::Single(_) => SPECIFICITY_EXACT_NAME,
-    };
-    Some(score)
-}
-
 /// Whether a request path matches a declared prefix at a segment boundary.
 ///
 /// Mirrors the host router's reading in `filter/src/path_match.rs`: one
@@ -3899,47 +3854,6 @@ fn http_method_matches(accepted: Option<&StringOrList>, method: Option<&str>) ->
         .any(|name| name.eq_ignore_ascii_case(method))
 }
 
-/// The bonus a `method:` narrowing adds to whatever the path scored, scaled by
-/// how many methods it names so the narrower of two selectors on one path wins.
-/// One method takes the whole [`SPECIFICITY_METHOD_NARROWED`] and each further
-/// method gives one back, with a floor of 1 so any narrowing still outranks
-/// none. The gateway's own router orders routes by
-/// `(is_exact, path_len, constraint_count)`, so counting the constraint rather
-/// than noting its presence is how the router itself breaks this tie.
-///
-/// The floor makes a pathologically long method list score 1 rather than wrap
-/// past an unnarrowed route, and the ceiling keeps the whole range under
-/// [`SPECIFICITY_SCOPE_MATCH`] and far under
-/// [`SPECIFICITY_PATH_PREFIX_STEP`].
-fn method_narrowing_bonus(method: Option<&StringOrList>) -> usize {
-    match normalized_methods(method) {
-        None => 0,
-        Some(methods) => SPECIFICITY_METHOD_NARROWED
-            .saturating_sub(methods.len().saturating_sub(1))
-            .max(1),
-    }
-}
-
-/// Score an `http:` selector against a request path and method, or `None` when
-/// it does not match. The method narrowing both gates the match and adds to the
-/// score, so the narrower of two routes on one path wins whichever order they
-/// are declared in. The total saturates, since an exact path already scores
-/// half the range.
-fn score_http_match(selector: &HttpSelector, path: &str, method: Option<&str>) -> Option<usize> {
-    if !path.starts_with('/') || !http_method_matches(selector.method(), method) {
-        return None;
-    }
-    let path_score = if let Some(prefix) = selector.path_prefix() {
-        path_prefix_matches(path, prefix)
-            .then(|| path_prefix_specificity(prefix).saturating_mul(SPECIFICITY_PATH_PREFIX_STEP))
-    } else {
-        matched_exact_path(selector, path)
-            .is_some()
-            .then_some(SPECIFICITY_EXACT_PATH)
-    }?;
-    Some(path_score.saturating_add(method_narrowing_bonus(selector.method())))
-}
-
 /// Whether every header condition matches the request.
 ///
 /// A condition compares the whole value the host supplied under that name. A
@@ -3960,13 +3874,6 @@ fn http_header_matchers_match(
                 .is_some_and(|value| matcher.matches(value))
         })
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RouteSpecificity {
-    existing: usize,
-    header_count: usize,
-    exact_header_count: usize,
 }
 
 /// The static bundle-membership tags a route declares: its `meta.tags`
@@ -4690,10 +4597,8 @@ fn step_refs<'a>(
     request_entity_type: Option<&'a str>,
 ) -> Vec<StepRef<'a>> {
     let mut steps = Vec::new();
-    for layer in step_list_layers(config, block, route, request_entity_type) {
-        if layer.config.replace_inherited {
-            steps.clear();
-        }
+    let layers = step_list_layers(config, block, route, request_entity_type);
+    for layer in layers::in_force(layers, |layer| layer.config.replace_inherited) {
         steps.extend(
             layer
                 .config
@@ -4853,10 +4758,7 @@ fn step_section_label(source: SectionSource<'_>, route_index: Option<usize>) -> 
 /// Stack step-list layers into a dispatch list, honoring `replace_inherited`.
 fn fold_step_layers(layers: Vec<SectionLayer<'_, RouteStepList>>) -> Vec<ResolvedPlugin> {
     let mut steps: Vec<&RouteStep> = Vec::new();
-    for layer in layers {
-        if layer.config.replace_inherited {
-            steps.clear();
-        }
+    for layer in layers::in_force(layers, |layer| layer.config.replace_inherited) {
         steps.extend(layer.config.steps.iter());
     }
     steps
@@ -4870,14 +4772,10 @@ fn fold_step_layers(layers: Vec<SectionLayer<'_, RouteStepList>>) -> Vec<Resolve
 fn fold_authentication_layers<'a>(
     layers: Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>>,
 ) -> Vec<&'a crate::identity::AuthenticationEntry> {
-    let mut entries = Vec::new();
-    for layer in layers {
-        if layer.config.replace_inherited {
-            entries.clear();
-        }
-        entries.extend(layer.config.steps.iter());
-    }
-    entries
+    layers::in_force(layers, |layer| layer.config.replace_inherited)
+        .into_iter()
+        .flat_map(|layer| layer.config.steps.iter())
+        .collect()
 }
 
 /// One step as the dispatch list carries it.
@@ -5902,84 +5800,7 @@ pub fn resolve_route<'a>(
     config: &'a PolicyConfig,
     query: RouteQuery<'_>,
 ) -> Option<MatchedRoute<'a>> {
-    let mut best: Option<(RouteSpecificity, MatchedRoute<'a>)> = None;
-
-    for route in &config.routes {
-        let route_scope = route.meta.as_ref().and_then(|m| m.scope.as_deref());
-        let scope_bonus = match (route_scope, query.scope) {
-            (None, _) => 0,                                              // route is global
-            (Some(rs), Some(rq)) if rs == rq => SPECIFICITY_SCOPE_MATCH, // scopes match
-            (Some(_), _) => continue,                                    // scope mismatch — skip
-        };
-
-        let Some((mut specificity, name)) = score_route_match(route, query) else {
-            continue;
-        };
-
-        specificity.existing = specificity.existing.saturating_add(scope_bonus);
-
-        if best
-            .as_ref()
-            .is_none_or(|(best_specificity, _)| specificity > *best_specificity)
-        {
-            best = Some((specificity, MatchedRoute { route, name }));
-        }
-    }
-
-    best.map(|(_, matched)| matched)
-}
-
-/// Score one route against a query, with the name it would resolve to, or
-/// `None` when it does not match.
-///
-/// HTTP scores on its own scale in its own arm, so the four name selectors keep
-/// the buckets and the arithmetic they have.
-fn score_route_match(
-    route: &RouteEntry,
-    query: RouteQuery<'_>,
-) -> Option<(RouteSpecificity, String)> {
-    if query.entity_type == ENTITY_HTTP {
-        let selector = route.http.as_ref()?;
-        let headers = selector.header_matchers();
-        let score = score_http_match(selector, query.path, query.method)?;
-        if !http_header_matchers_match(headers, query.headers) {
-            return None;
-        }
-        let (header_count, exact_header_count) = headers.map_or((0, 0), |matchers| {
-            (
-                matchers.len(),
-                matchers
-                    .values()
-                    .filter(|matcher| matches!(matcher, HttpHeaderMatcher::Exact(_)))
-                    .count(),
-            )
-        });
-        return Some((
-            RouteSpecificity {
-                existing: score,
-                header_count,
-                exact_header_count,
-            },
-            matched_http_name(selector, query.path)?,
-        ));
-    }
-
-    let matcher = match query.entity_type {
-        ENTITY_TOOL => route.tool.as_ref(),
-        ENTITY_RESOURCE => route.resource.as_ref(),
-        ENTITY_PROMPT => route.prompt.as_ref(),
-        ENTITY_LLM => route.llm.as_ref(),
-        _ => None,
-    }?;
-    let score = score_entity_match(Some(matcher), query.name)?;
-    Some((
-        RouteSpecificity {
-            existing: score,
-            header_count: 0,
-            exact_header_count: 0,
-        },
-        matched_selector_name(matcher, query.name)?,
-    ))
+    route_choice::choose(&config.routes, query)
 }
 
 #[cfg(test)]
@@ -5995,6 +5816,9 @@ fn score_route_match(
     reason = "tests"
 )]
 mod tests {
+    use super::route_choice::{
+        SPECIFICITY_EXACT_PATH, SPECIFICITY_PATH_PREFIX_STEP, SPECIFICITY_SCOPE_MATCH,
+    };
     use super::*;
 
     /// The name the route table resolves for a request, or `None` when nothing
@@ -6383,6 +6207,7 @@ plugins:
         for cap in [
             crate::extensions::CAP_FRAMEWORK_PUBLISH_METADATA,
             crate::extensions::CAP_FRAMEWORK_NARROW_CREDENTIALS,
+            crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION,
             crate::extensions::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS,
         ] {
             let yaml = format!(
@@ -11857,6 +11682,23 @@ routes:
 
     /// A method set built directly, so a case can name one no operator would
     /// write. Distinct tokens, since matching reads the set deduplicated.
+    fn method_narrowing_bonus(method: Option<&StringOrList>) -> usize {
+        route_choice::method_bonus(normalized_methods(method).map(|methods| methods.len()))
+    }
+
+    /// The path and method part of the score, for a selector without headers.
+    fn score_http_match(
+        selector: &HttpSelector,
+        path: &str,
+        method: Option<&str>,
+    ) -> Option<usize> {
+        let route = RouteEntry {
+            http: Some(selector.clone()),
+            ..RouteEntry::default()
+        };
+        route_choice::score(&route, RouteQuery::http(path, method))
+    }
+
     fn methods(count: usize) -> StringOrList {
         StringOrList::List((0..count).map(|i| format!("M{i}")).collect())
     }

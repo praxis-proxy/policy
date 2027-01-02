@@ -1,0 +1,13 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1572,7 +1572,7 @@
+             branches.push(Box::pin(async move {
+                 match handler.invoke(&**payload_clone, &filtered, &mut ctx).await {
+                     Ok(result_box) => match extract_erased(result_box) {
+-                        Some(erased) if !erased.continue_processing => {
++                        Some(erased) if !erased.continue_processing && erased.modified_extensions.is_none() => {
+                             let violation = erased.violation.map(|mut v| {
+                                 v.plugin_name = Some(plugin_name);
+                                 v

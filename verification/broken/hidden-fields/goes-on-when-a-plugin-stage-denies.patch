@@ -1,0 +1,15 @@
+Breaks: a_plugin_stage_denies_if_its_settings_let_it_block
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2223,9 +2223,7 @@
+                         }
+                         continue;
+                     },
+-                    Decision::Deny { reason, .. } => {
+-                        reason.unwrap_or_else(|| format!("plugin `{name}` denied"))
+-                    },
++                    Decision::Deny { .. } => continue,
+                 }
+             },
+             // Fail-closed: plugin dispatch failure halts the pipeline.

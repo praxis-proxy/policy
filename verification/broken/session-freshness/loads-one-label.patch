@@ -1,0 +1,13 @@
+Breaks: saved_labels_decide_the_next_request_on_another_replica
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -803,7 +803,7 @@
+         .as_ref()
+         .map(|s| (**s).clone())
+         .unwrap_or_default();
+-    for l in labels {
++    for l in labels.iter().take(1) {
+         security.add_label(l.clone());
+     }
+     extensions.security = Some(Arc::new(security));

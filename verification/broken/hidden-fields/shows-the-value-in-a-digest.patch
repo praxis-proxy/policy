@@ -1,0 +1,13 @@
+Breaks: a_digest_does_not_show_the_value
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs
+@@ -89,7 +89,7 @@
+     use std::hash::{Hash as _, Hasher as _};
+     let mut h = std::collections::hash_map::DefaultHasher::new();
+     value_for_hash(value).hash(&mut h);
+-    format!("hash:{:016x}", h.finish())
++    format!("hash:{:016x}{value}", h.finish())
+ }
+ 
+ /// Why a value that is not a string cannot be masked.

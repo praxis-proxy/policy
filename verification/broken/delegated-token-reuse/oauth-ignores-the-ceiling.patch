@@ -1,0 +1,13 @@
+Breaks: serve_window_is_capped_by_the_ttl_ceiling
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/config.rs
+@@ -257,7 +257,7 @@
+     /// reported itself enabled. Callers treat `None` as "mint, do not
+     /// insert" and say so once.
+     pub fn serve_window(&self, lifetime: Duration, jitter_byte: u8) -> Option<Duration> {
+-        let capped = lifetime.min(Duration::from_secs(self.ttl_ceiling_seconds));
++        let capped = lifetime;
+         // Via `u32` so the widening is lossless: seconds do not approach
+         // the 52-bit mantissa, and a direct `u64 as f64` is a precision
+         // cast the workspace denies. `u32::MAX` seconds is 136 years,

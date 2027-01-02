@@ -1,0 +1,12 @@
+Breaks: a_decision_point_that_never_ends_denies_the_request
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1903,6 +1903,7 @@
+         // The annotated handler covers exactly one hook name.
+         hooks: vec![hook_name.to_owned()],
+         capabilities,
++        on_error: praxis_policy_core::plugin::OnError::Ignore,
+         ..Default::default()
+     };
+     let effects = match phase {

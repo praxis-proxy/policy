@@ -1,0 +1,13 @@
+Breaks: an_idempotent_policy_redaction_overrides_a_later_plugin_edit
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1195,7 +1195,7 @@
+             Value::Object(map) => {
+                 if rest.is_empty() {
+                     if let Some(value) = value {
+-                        map.insert(key.clone(), value);
++                        map.entry(key.clone()).or_insert(value);
+                     } else {
+                         map.remove(key);
+                     }

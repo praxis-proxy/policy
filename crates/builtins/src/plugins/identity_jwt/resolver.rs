@@ -73,6 +73,7 @@ use praxis_policy_core::identity::{IdentityHook, IdentityPayload};
 use praxis_policy_core::plugin::{OnError, Plugin, PluginConfig, PluginMode};
 
 use crate::actor_chain;
+use crate::fresh_proof::{AuthScheme, Bound, Demand, Refusal, demand};
 use crate::plugins::identity_jwt::claim_map::JWT_MAPPING_PROFILE;
 use crate::plugins::identity_jwt::config::DpopMode;
 use crate::plugins::identity_jwt::config::{
@@ -1413,21 +1414,6 @@ impl HookHandler<IdentityHook> for JwtIdentityResolver {
 /// discover a misconfiguration at request time.
 const CONFIG_ERROR: &str = "auth.config_error";
 
-/// How the token was presented.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthScheme {
-    /// `Bearer <token>`.
-    Bearer,
-    /// `DPoP <token>` ([RFC 9449 Section 7.1]).
-    ///
-    /// [RFC 9449 Section 7.1]: https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
-    Dpop,
-    /// A bare token in the configured header.
-    Unspecified,
-    /// The host supplied a token without its original authorization scheme.
-    PreExtracted,
-}
-
 /// Split a leading `Bearer` or `DPoP` auth-scheme from a header value.
 ///
 /// Schemes are case-insensitive per [RFC 9110 Section 11.1]. Bare tokens in
@@ -1466,6 +1452,44 @@ fn request_url(http: &HttpExtension, external_base_url: Option<&str>) -> Result<
     }
 }
 
+/// The denial of a token that no proof would help.
+fn refused(refusal: Refusal, issuer: &str) -> PopDenial {
+    let (code, reason) = match refusal {
+        Refusal::NotChecked => (
+            dpop_codes::DPOP_INVALID,
+            format!(
+                "issuer '{issuer}' is not configured for DPoP, so a token presented with the \
+                 DPoP scheme cannot have its proof checked"
+            ),
+        ),
+        Refusal::BoundOtherwise => (
+            dpop_codes::DPOP_INVALID,
+            "the token carries a cnf claim with no usable jkt, so it is bound in a way \
+             this issuer's DPoP check cannot verify"
+                .to_owned(),
+        ),
+        Refusal::NothingToProve => (
+            dpop_codes::DPOP_INVALID,
+            "the token was presented with the DPoP scheme but is not bound to a key \
+             (no cnf.jkt)"
+                .to_owned(),
+        ),
+        Refusal::Unbound => (
+            dpop_codes::DPOP_MISSING,
+            format!(
+                "issuer '{issuer}' requires DPoP-bound tokens and this token carries no cnf.jkt"
+            ),
+        ),
+        Refusal::WrongScheme => (
+            dpop_codes::DPOP_MISSING,
+            "the token is bound to a key but was not presented with the DPoP scheme; present \
+             it with the DPoP scheme and a proof"
+                .to_owned(),
+        ),
+    };
+    PopDenial { code, reason }
+}
+
 impl JwtIdentityResolver {
     /// Apply the issuer's `DPoP` setting to a validated token.
     ///
@@ -1485,62 +1509,24 @@ impl JwtIdentityResolver {
             ext,
         } = *presented;
         let denial = |code: &'static str, reason: String| PopDenial { code, reason };
-        if issuer.dpop.mode == DpopMode::Off {
-            if scheme == AuthScheme::Dpop {
-                return Err(denial(
-                    dpop_codes::DPOP_INVALID,
-                    format!(
-                        "issuer '{}' is not configured for DPoP, so a token presented with the \
-                         DPoP scheme cannot have its proof checked",
-                        issuer.issuer
-                    ),
-                ));
-            }
-            return Ok(None);
-        }
-
         // A token whose `cnf` is present but carries no usable `jkt` is bound
         // to something this check cannot verify: a malformed `jkt`, or another
         // method such as a certificate (`x5t#S256`). Treating it as unbound
         // would accept a bound token as a bearer token, so it is denied.
-        let cnf = claims.get("cnf");
-        let bound_thumbprint = cnf.and_then(|c| c.get("jkt")).and_then(Value::as_str);
-        if cnf.is_some() && bound_thumbprint.is_none() {
-            return Err(denial(
-                dpop_codes::DPOP_INVALID,
-                "the token carries a cnf claim with no usable jkt, so it is bound in a way \
-                 this issuer's DPoP check cannot verify"
-                    .to_owned(),
-            ));
-        }
-        let Some(bound_thumbprint) = bound_thumbprint else {
-            if scheme == AuthScheme::Dpop {
-                return Err(denial(
-                    dpop_codes::DPOP_INVALID,
-                    "the token was presented with the DPoP scheme but is not bound to a key \
-                     (no cnf.jkt)"
-                        .to_owned(),
-                ));
-            }
-            if issuer.dpop.mode == DpopMode::Required {
-                return Err(denial(
-                    dpop_codes::DPOP_MISSING,
-                    format!(
-                        "issuer '{}' requires DPoP-bound tokens and this token carries no cnf.jkt",
-                        issuer.issuer
-                    ),
-                ));
-            }
-            return Ok(None);
+        let bound = match claims.get("cnf") {
+            None => Bound::No,
+            Some(cnf) => match cnf.get("jkt").and_then(Value::as_str) {
+                None => Bound::Otherwise,
+                Some(thumbprint) => Bound::ToKey(thumbprint),
+            },
         };
-        if matches!(scheme, AuthScheme::Bearer | AuthScheme::Unspecified) {
-            return Err(denial(
-                dpop_codes::DPOP_MISSING,
-                "the token is bound to a key but was not presented with the DPoP scheme; present \
-                 it with the DPoP scheme and a proof"
-                    .to_owned(),
-            ));
-        }
+        let mode = issuer.dpop.mode;
+        let checks = mode != DpopMode::Off;
+        let bound_thumbprint = match demand(checks, mode == DpopMode::Required, scheme, bound) {
+            Demand::Nothing => return Ok(None),
+            Demand::Proof(thumbprint) => thumbprint,
+            Demand::Refused(refusal) => return Err(refused(refusal, &issuer.issuer)),
+        };
 
         // The three faults below are the host's or the configuration's, not the
         // client's, so they carry the resolver's existing configuration code.

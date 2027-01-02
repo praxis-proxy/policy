@@ -279,6 +279,10 @@ praxis-policy-plugin-pii-scanner = { path = "reference/plugins/pii-scanner" }
 # Kept in the workspace table so version bumps stay one-line.
 criterion = { version = "0.8.2", features = ["html_reports", "async_tokio"] }
 
+# Property tests. `std` only: the defaults add forked subprocesses and a
+# timeout harness that nothing here uses.
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
 # Cross-crate inlining and dead-code elimination, one codegen unit for
 # optimization quality.
 #
@@ -342,7 +346,11 @@ redundant_lifetimes = "deny"
 # A stale feature name in a `cfg` predicate is otherwise only a warning, which
 # is how a rename can silently disable a gated export. Denying it turns that
 # into a build error at the moment the rename happens.
-unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "deny", check-cfg = [
+  'cfg(loom)',
+  'cfg(verus)',
+  'cfg(verus_keep_ghost)',
+] }
 # Closed from the import backlog: measured at zero violations across
 # --workspace --all-targets --all-features, so enforcing costs no code change.
 unused_extern_crates = "deny"

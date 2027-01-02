@@ -31,12 +31,18 @@
 // them. A total budget bounds the whole loop, and the loop stops rather
 // than starting an attempt it cannot finish.
 
+mod choice;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+mod random_tests;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
+use choice::{goes_again, is_worth_repeating};
 
 /// Process-wide counter used to decorrelate backoff between concurrent
 /// callers.
@@ -153,21 +159,7 @@ impl RetryPolicy {
     /// request is only repeated when the caller declared the operation
     /// idempotent.
     pub fn should_retry(&self, err: &HttpTransportError) -> bool {
-        match err {
-            // Safe to repeat, but it will fail identically and each
-            // attempt feeds the host's circuit breaker.
-            HttpTransportError::Rejected(_) => false,
-            // A malformed request is deterministic. Repeating it is a
-            // busy loop against a bug.
-            HttpTransportError::InvalidRequest(_) => false,
-            // The peer answered; we declined the answer. A repeat gets
-            // the same oversized body.
-            HttpTransportError::ResponseTooLarge { .. } => false,
-            // A refusal: the same credential is refused again.
-            HttpTransportError::UnauthorizedIo(_)
-            | HttpTransportError::UnauthorizedResponseTooLarge { .. } => false,
-            other => self.retry_delivered || !other.may_have_reached_peer(),
-        }
+        is_worth_repeating(self.retry_delivered, err)
     }
 
     /// Backoff before the attempt after `completed_attempts`, jittered.
@@ -326,7 +318,7 @@ pub(crate) async fn execute_with_retry_until_counted(
             Err(error) => error,
         };
 
-        if attempt >= policy.max_attempts || !policy.should_retry(&err) {
+        if !goes_again(attempt, policy.max_attempts, policy.retry_delivered, &err) {
             return Err((err, attempt));
         }
 

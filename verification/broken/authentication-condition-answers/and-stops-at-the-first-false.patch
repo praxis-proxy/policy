@@ -1,0 +1,14 @@
+Breaks: result is Ok <==>
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -190,6 +190,9 @@
+             assert(is_settled(parts@[it.index@], *bag, holds));
+         }
+         all = holds && all;
++        if !all {
++            return Ok(false);
++        }
+     }
+     Ok(all)
+ }

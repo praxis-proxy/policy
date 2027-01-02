@@ -1,0 +1,12 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -211,6 +211,7 @@
+             .content
+             .iter()
+             .any(|part| matches!(part, ContentPart::PromptRequest { .. }))
++            && !matches!(msg.content.first(), Some(ContentPart::ToolCall { .. }))
+         {
+             ReplacedPart::PromptRequest
+         } else {

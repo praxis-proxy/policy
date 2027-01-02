@@ -1,0 +1,13 @@
+Breaks: an_item_is_found_where_it_stood_before_the_omissions
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -99,7 +99,7 @@
+                 && !omitted.is_empty()
+             {
+                 for item in omitted {
+-                    if item <= index {
++                    if item < index {
+                         index += 1;
+                     }
+                 }

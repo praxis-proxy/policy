@@ -1,0 +1,12 @@
+Breaks: final(self).args@ == layered(old(self).args@, more_specific.args@)
+
+--- a/crates/ppe-apl-core/src/rules/layering.rs
++++ b/crates/ppe-apl-core/src/rules/layering.rs
+@@ -66,7 +66,6 @@
+         // args and result: the newer layer wins on field collision, so drop
+         // the rules it redefines, then push its own.
+         plumbing::drop_redefined(&mut self.args, &newer.args);
+-        self.args.append(&mut newer.args);
+         plumbing::drop_redefined(&mut self.result, &newer.result);
+         self.result.append(&mut newer.result);
+ 

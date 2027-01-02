@@ -1109,6 +1109,45 @@ async fn a_strict_exchange_with_no_issued_token_type_denies() {
     assert_eq!(violation.code, "delegation.bad_response");
 }
 
+/// With the cache on, the first answer would otherwise be served to all later
+/// requests.
+#[tokio::test]
+async fn a_jwt_for_someone_or_somewhere_else_is_refused_and_not_cached() {
+    let audience = "https://hr.example.com";
+    for (claims, code) in [
+        (
+            json!({ "sub": "bob", "aud": audience }),
+            "delegation.subject_mismatch",
+        ),
+        (
+            json!({ "sub": "alice", "aud": "https://pay.example.com" }),
+            "delegation.audience_mismatch",
+        ),
+    ] {
+        let body = json!({
+            "access_token": test_jwt(claims),
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "expires_in": 300,
+        });
+        let http = idp(200, &body.to_string());
+        let mut cfg = plugin_config(&token_endpoint());
+        let config = cfg.config.as_mut().expect("delegator config");
+        config["strict_response_validation"] = json!(true);
+        config["cache"] = json!({ "enabled": true, "subjects": ["user"] });
+        let mgr = build_manager_with_config(&http, cfg).await;
+
+        for call in 1..=2 {
+            let payload = DelegationPayload::new(test_jwt(json!({ "sub": "alice" })), "pay")
+                .with_target_type(TargetType::Tool)
+                .with_target_audience(audience);
+            let result = invoke(&mgr, payload).await;
+            let violation = result.violation.expect("the answer is refused");
+            assert_eq!(violation.code, code);
+            assert_eq!(http.call_count_for(TOKEN_PATH), call);
+        }
+    }
+}
+
 // =====================================================================
 // Lifetime and metadata of the minted token
 // =====================================================================

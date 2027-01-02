@@ -1,0 +1,12 @@
+Breaks: result is None <==> is_for(said, wanted),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -172,6 +172,7 @@
+         return Some(Misfit::Method);
+     }
+     match said.url {
++        None => {},
+         Some(url) if url == wanted.url => {},
+         _ => return Some(Misfit::Url),
+     }

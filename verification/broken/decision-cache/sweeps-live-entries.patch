@@ -1,0 +1,13 @@
+Breaks: dropping_what_expired_keeps_the_rest_as_it_was
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs
+@@ -65,7 +65,7 @@
+     now: Instant,
+ ) {
+     order.retain(|key| match entries.get(key) {
+-        Some(slot) if is_live(slot.expires_at, now) => true,
++        Some(slot) if slot.expires_at <= now => true,
+         _ => {
+             entries.remove(key);
+             false

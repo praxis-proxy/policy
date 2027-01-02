@@ -1,0 +1,13 @@
+Breaks: a_late_proof_is_retained_for_the_full_window_across_gateway_clocks
+
+--- a/crates/builtins/src/plugins/identity_jwt/dpop.rs
++++ b/crates/builtins/src/plugins/identity_jwt/dpop.rs
+@@ -618,7 +618,7 @@
+ 
+     /// When the replay guard may forget a proof first used at `now`.
+     fn retained_until(&self, now: i64) -> i64 {
+-        remember_until(now, self.config.iat_window_seconds)
++        remember_until(now, self.config.iat_window_seconds / 2)
+     }
+ 
+     /// Record the proof's `jti` in the replay guard, denying a second use.

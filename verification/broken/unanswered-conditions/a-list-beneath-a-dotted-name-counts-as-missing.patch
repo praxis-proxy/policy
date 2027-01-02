@@ -1,0 +1,12 @@
+Breaks: a_value_that_cannot_be_judged_beneath_a_dotted_name_denies_the_request
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -487,6 +487,7 @@
+     fn of<'v>(members: impl IntoIterator<Item = (&'v String, &'v Value)>) -> Self {
+         let inside = members
+             .into_iter()
++            .filter(|(_, value)| !value.is_array())
+             .map(|(name, value)| {
+                 let names = match value {
+                     Value::Object(map) => Self::of(map),

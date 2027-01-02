@@ -1,0 +1,12 @@
+Breaks: ==> kept@ == #[trigger] standing(layers@.take(it.index@), says)
+
+--- a/crates/ppe-core/src/config/layers.rs
++++ b/crates/ppe-core/src/config/layers.rs
+@@ -53,6 +53,7 @@
+         let starts_over = replaces(&layer);
+         if starts_over {
+             kept.clear();
++            continue;
+         }
+         kept.push(layer);
+         #[cfg(verus)]

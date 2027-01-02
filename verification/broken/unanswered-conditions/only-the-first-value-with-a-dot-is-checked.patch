@@ -1,0 +1,15 @@
+Breaks: each_looked_up_value_with_a_dot_is_checked
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -355,7 +355,9 @@
+             out.push('.');
+             let start = out.len();
+             out.push_str(&segment);
+-            looked_up.push(start..out.len());
++            if looked_up.is_empty() {
++                looked_up.push(start..out.len());
++            }
+             last = inner;
+             rest = after.get(close + 1..)?;
+         }

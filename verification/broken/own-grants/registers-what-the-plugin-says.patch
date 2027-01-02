@@ -1,0 +1,14 @@
+Breaks: a_registered_plugin_holds_only_what_its_own_registration_grants
+
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -86,7 +86,8 @@
+     /// The `trusted_config` must come from the config loader or engine,
+     /// NOT from `plugin.config()`. The plugin may hold its own copy
+     /// for reading during `execute()`, but the engine never consults it.
+-    pub fn new(plugin: Arc<dyn Plugin>, trusted_config: PluginConfig) -> Self {
++    pub fn new(plugin: Arc<dyn Plugin>, _: PluginConfig) -> Self {
++        let trusted_config = plugin.config().clone();
+         Self {
+             plugin,
+             trusted_config,

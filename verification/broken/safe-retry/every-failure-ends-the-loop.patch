@@ -1,0 +1,13 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -318,7 +318,7 @@
+             Err(error) => error,
+         };
+ 
+-        if !goes_again(attempt, policy.max_attempts, policy.retry_delivered, &err) {
++        if attempt > 1 || !goes_again(attempt, policy.max_attempts, policy.retry_delivered, &err) {
+             return Err((err, attempt));
+         }
+ 

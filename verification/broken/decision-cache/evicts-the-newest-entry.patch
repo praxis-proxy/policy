@@ -1,0 +1,13 @@
+Breaks: fifo_evicts_the_oldest_live_entry
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store.rs
+@@ -199,7 +199,7 @@
+         while is_new && self.entries.len() >= self.max_entries {
+             #[cfg(verus)]
+             proof! { trusted::a_cache_key_is_a_lawful_key(); }
+-            if let Some(old) = self.order.pop_front() {
++            if let Some(old) = self.order.pop_back() {
+                 self.entries.remove(&old);
+                 evicted = true;
+             } else {

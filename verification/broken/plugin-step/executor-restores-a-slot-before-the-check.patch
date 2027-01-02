@@ -1,0 +1,13 @@
+Breaks: the_executor_changes_a_request_only_as_settle_says
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1325,7 +1325,7 @@
+                             // handler decided, goes through this call.
+                             let returned = Returned {
+                                 allows: erased.continue_processing,
+-                                extensions: erased.modified_extensions.take(),
++                                extensions: erased.modified_extensions.take().map(|mut owned| { owned.mcp.clone_from(&extensions.mcp); owned }),
+                                 session: erased.published_session.take(),
+                             };
+                             let settled =

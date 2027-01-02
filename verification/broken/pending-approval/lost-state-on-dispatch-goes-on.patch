@@ -1,0 +1,13 @@
+Breaks: lost_approval_state_is_told_apart_at_every_operation
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -152,7 +152,7 @@
+             return Err(match result.violation {
+                 Some(v) => {
+                     let reason = format!("{op}: plugin `{plugin_name}` halted: {}", v.reason);
+-                    if v.code == STORE_UNAVAILABLE_CODE {
++                    if judging && v.code == STORE_UNAVAILABLE_CODE {
+                         ElicitationError::StoreUnavailable {
+                             code: v.code,
+                             reason,

@@ -1,0 +1,12 @@
+Breaks: same_ungranted_slots(
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -344,6 +344,7 @@
+     // only slot in that position, which is why it must not be able to drag
+     // a gated slot along with it.
+     current.custom = owned.custom.map(Arc::new);
++    current.request = owned.request;
+     current.raw_credentials = merge_raw_credentials(
+         current.raw_credentials.take(),
+         owned.raw_credentials,

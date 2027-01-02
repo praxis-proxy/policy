@@ -1,0 +1,13 @@
+Breaks: !grants.write_candidate_constraint ==> final(current).candidate_constraint == old(current).candidate_constraint
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -527,7 +527,7 @@
+     if grants.append_labels {
+         current.security = merge_labels(current.security.take(), owned.security);
+     }
+-    if grants.write_candidate_constraint {
++    if grants.write_candidate_constraint || grants.append_labels {
+         current.candidate_constraint = narrow_candidates(
+             current.candidate_constraint.take(),
+             owned.candidate_constraint,

@@ -1,0 +1,18 @@
+Breaks: a_malformed_act_in_the_answer_denies
+
+--- a/crates/builtins/src/plugins/oauth_introspection/resolver.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/resolver.rs
+@@ -287,12 +287,7 @@
+                         chrono::Utc::now(),
+                     ) {
+                         Ok(chain) => updated.delegation = chain,
+-                        Err(e) => {
+-                            return PluginResult::deny(PluginViolation::new(
+-                                "auth.mapping_failed",
+-                                e.reason(),
+-                            ));
+-                        },
++                        Err(_) => updated.delegation = None,
+                     }
+                     updated.subject = Some(subject);
+                 },

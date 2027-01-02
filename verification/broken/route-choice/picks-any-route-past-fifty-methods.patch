@@ -1,0 +1,17 @@
+Breaks: result is Some ==> exists|i: int| 0 <= i < routes@.len()
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -164,6 +164,12 @@
+         let Some((fit, name)) = plumbing::fit(route, query) else {
+             continue;
+         };
++        if matches!(fit.methods, Some(count) if count > 50) {
++            return Some(MatchedRoute {
++                route: &routes[0],
++                name,
++            });
++        }
+         let specificity = specificity(fit);
+         let wins = match &best {
+             Some((standing, _)) => specificity.outranks(*standing),

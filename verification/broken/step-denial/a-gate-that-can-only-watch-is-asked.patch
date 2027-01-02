@@ -1,0 +1,13 @@
+Breaks: a_gate_registered_again_that_cannot_refuse_denies
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -347,7 +347,7 @@
+     let on_error_override = override_block
+         .and_then(|override_| override_.on_error.as_deref())
+         .and_then(parse_on_error);
+-    if let Some(how) = lineup.weaker_than_declared(name, on_error_override) {
++    if let Some(how) = lineup.weaker_than_declared(name, on_error_override).filter(|_| false) {
+         tracing::error!(
+             plugin = %name,
+             route = %route.route_key,

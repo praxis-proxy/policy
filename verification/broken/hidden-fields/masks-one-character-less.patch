@@ -1,0 +1,13 @@
+Breaks: hidden == if original@.len() > keep_last { original@.len() - keep_last } else { 0 }
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -168,7 +168,7 @@
+         result@ == masked(original@, keep_last as nat),
+ ))]
+ fn mask(original: &[char], keep_last: usize) -> Vec<char> {
+-    let hidden = original.len().saturating_sub(keep_last);
++    let hidden = original.len().saturating_sub(keep_last).saturating_sub(1);
+     let mut result: Vec<char> = Vec::new();
+     #[cfg_attr(verus, verus_spec(it =>
+         invariant

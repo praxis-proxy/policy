@@ -1,0 +1,13 @@
+Breaks: skipped_conditional_fetch_obeys_each_missing_source_rule
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -296,6 +296,8 @@
+     .with_details(details)
+     .with_proto_error_code(403);
+ 
++    let mut result = result;
++    result.modified_extensions = None;
+     deny_allowed(violation, result)
+ }
+ 

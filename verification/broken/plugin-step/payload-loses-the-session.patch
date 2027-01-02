@@ -1,0 +1,16 @@
+Breaks: the_executor_changes_a_request_only_as_settle_says
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1326,7 +1326,10 @@
+                             let returned = Returned {
+                                 allows: erased.continue_processing,
+                                 extensions: erased.modified_extensions.take(),
+-                                session: erased.published_session.take(),
++                                session: erased
++                                    .published_session
++                                    .take()
++                                    .filter(|_| erased.modified_payload.is_none()),
+                             };
+                             let settled =
+                                 update::settle(extensions, returned, &entry.plugin_ref, can_modify);

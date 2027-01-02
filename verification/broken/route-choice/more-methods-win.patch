@@ -1,0 +1,13 @@
+Breaks: result == proofs::method_points(methods)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -255,7 +255,7 @@
+     match methods {
+         None => 0,
+         Some(count) if count < SPECIFICITY_METHOD_NARROWED => {
+-            SPECIFICITY_METHOD_NARROWED.saturating_sub(count.saturating_sub(1))
++            count
+         },
+         Some(_) => 1,
+     }

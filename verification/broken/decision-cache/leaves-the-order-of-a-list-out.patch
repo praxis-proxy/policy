@@ -1,0 +1,13 @@
+Breaks: only_the_same_question_is_hashed_from_the_same_bytes
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -287,6 +287,8 @@
+         serde_json::Value::Array(items) => {
+             hasher.absorb([7_u8])?;
+             hash_len(hasher, items.len())?;
++            let mut items: Vec<_> = items.iter().collect();
++            items.sort_by_key(|item| item.to_string());
+             for item in items {
+                 hash_json(hasher, item)?;
+             }

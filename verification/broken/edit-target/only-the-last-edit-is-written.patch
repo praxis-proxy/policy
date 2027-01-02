@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -868,7 +868,7 @@
+         }
+     }
+     let error = shape_changed(projection, args);
+-    for write in writes {
++    for write in writes.into_iter().rev().take(1) {
+         if field_parents(base, &write.path).as_deref() != Some(write.parents.as_slice()) {
+             return Err(error);
+         }

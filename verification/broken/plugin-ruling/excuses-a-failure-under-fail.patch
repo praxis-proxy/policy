@@ -1,0 +1,13 @@
+Breaks: can_block ==> (ruling is Halt <==> !permits_or_cancelled(ending, on_error))
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -73,7 +73,7 @@
+         Ending::Denied => Ruling::Proceed,
+         // Under every `on_error`, since nobody knows what it would have decided.
+         Ending::Lost if can_block => Ruling::Halt,
+-        Ending::Failed if can_block && matches!(on_error, OnError::Fail) => Ruling::Halt,
++        Ending::Failed if can_block && matches!(on_error, OnError::Disable) => Ruling::Halt,
+         Ending::Failed | Ending::Lost => Ruling::Excuse {
+             disables: matches!(on_error, OnError::Disable),
+         },

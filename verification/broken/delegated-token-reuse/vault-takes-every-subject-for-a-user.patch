@@ -1,0 +1,13 @@
+Breaks: cache_isolates_identities_audiences_and_subject_modes
+
+--- a/crates/builtins/src/plugins/delegator_vault/delegator.rs
++++ b/crates/builtins/src/plugins/delegator_vault/delegator.rs
+@@ -430,7 +430,7 @@
+                      cannot delegate without an authenticated credential",
+                 ));
+             }
+-            let key = CredentialCache::cache_key(subject, &resolved_path, audience, credential);
++            let key = CredentialCache::cache_key(&DelegationSubject::User, &resolved_path, audience, credential);
+             match cache
+                 .get_or_mint(
+                     key,

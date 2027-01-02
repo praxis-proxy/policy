@@ -1,0 +1,13 @@
+Breaks: what_a_rule_checked_is_checked_again_after_a_later_plugin
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -631,7 +631,7 @@
+             },
+         }
+         // Without a plugin, the checks ran on the value as it was.
+-        hides.found(path, parents, (!runs_plugins).then_some(current));
++        hides.found(path, parents, Some(current));
+     }
+     *modified |= apply_omissions(root, &mut omissions, plugins, phase).await;
+     outcome?;

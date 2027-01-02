@@ -1,0 +1,13 @@
+Breaks: every_item_and_every_lifetime_counts
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -384,7 +384,7 @@
+         narrowing: payload.route_attenuation().map(|att| Narrowing {
+             capabilities: set(&att.capabilities),
+             actions: set(&att.actions),
+-            ttl_seconds: att.ttl_seconds,
++            ttl_seconds: att.ttl_seconds.filter(|ttl| *ttl < 3600),
+         }),
+     };
+     Ok(CacheKey(delegation_key::key(secret.0.clone(), &delegation)))

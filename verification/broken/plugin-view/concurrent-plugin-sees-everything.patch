@@ -1,0 +1,14 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1768,7 +1768,8 @@
+             // Read-only, no write tokens. Wrap in Arc for 'static spawn.
+             let capabilities = &entry.plugin_ref.trusted_config().capabilities;
+             let filtered = Arc::new({
+-                let mut f = filter_extensions(extensions, capabilities);
++                let _ = capabilities;
++                let mut f = extensions.clone();
+                 // Refused here: this phase's work is cancelled or discarded
+                 // when the pipeline short-circuits, and an external act is not.
+                 f.effect_log = EffectLogSlot::not_permitted(

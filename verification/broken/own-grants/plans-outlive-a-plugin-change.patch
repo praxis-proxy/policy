@@ -1,0 +1,13 @@
+Breaks: concurrent_first_requests_share_one_override_per_generation
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -1288,7 +1288,7 @@
+ 
+ impl CachedDispatchPlan {
+     fn is_built_from(&self, lineup: &Arc<PluginLineup>) -> bool {
+-        std::ptr::eq(self.lineup.as_ptr(), Arc::as_ptr(lineup))
++        std::ptr::eq(self.lineup.as_ptr(), Arc::as_ptr(lineup)) || self.plan.initialized()
+     }
+ }
+ 

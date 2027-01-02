@@ -1,0 +1,13 @@
+Breaks: implies kept@ == #[trigger] standing(layers@.take(seen + 1), says)
+
+--- a/crates/ppe-core/src/config/layers.rs
++++ b/crates/ppe-core/src/config/layers.rs
+@@ -51,7 +51,7 @@
+             let ghost seen = it.index@ as int;
+         }
+         let starts_over = replaces(&layer);
+-        if starts_over {
++        if starts_over || !kept.is_empty() {
+             kept.clear();
+         }
+         kept.push(layer);

@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1572,7 +1572,7 @@
+             // canonical global_state, no merge-back.
+             let ctx = ctx_table.snapshot_context(plugin_id);
+             // Filter extensions per plugin — read-only, no write tokens.
+-            let capabilities = &entry.plugin_ref.trusted_config().capabilities;
++            let capabilities = &entry.plugin_ref.plugin().config().capabilities;
+             let mut filtered = filter_extensions(extensions, capabilities);
+             // Refused here: this phase's work is cancelled or discarded
+             // when the pipeline short-circuits, and an external act is not.

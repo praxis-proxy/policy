@@ -1,0 +1,13 @@
+Breaks: resolve_identity_bundle_replace_inherited_drops_the_layers_before_it
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -4747,7 +4747,7 @@
+ fn fold_authentication_layers<'a>(
+     layers: Vec<SectionLayer<'a, crate::identity::RouteIdentityConfig>>,
+ ) -> Vec<&'a crate::identity::AuthenticationEntry> {
+-    layers::in_force(layers, |layer| layer.config.replace_inherited)
++    layers::in_force(layers, |_| false)
+         .into_iter()
+         .flat_map(|layer| layer.config.steps.iter())
+         .collect()

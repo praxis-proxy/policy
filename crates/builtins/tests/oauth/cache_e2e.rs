@@ -92,12 +92,17 @@ impl HttpTransport for ScriptedIdp {
         // the `this_workload` case: the delegator is the principal.
         let form = String::from_utf8_lossy(&req.body).into_owned();
         let subject = form_field(&form, "subject_token").unwrap_or_else(|| "gateway".to_owned());
+        // Granted as asked: anything else is refused.
+        let scope = form_field(&form, "scope")
+            .unwrap_or_default()
+            .replace("%3A", ":")
+            .replace('+', " ");
 
         let body = json!({
             "access_token": format!("{subject}-minted"),
             "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
             "expires_in": 300,
-            "scope": "read:compensation",
+            "scope": scope,
         })
         .to_string();
         Ok(HttpResponse::new(200, Bytes::from(body)))
@@ -277,6 +282,35 @@ async fn two_callers_are_never_handed_each_others_token() {
     assert_eq!(alice_source, "cache");
 
     assert_eq!(idp.calls(), 2, "one exchange each, and no third");
+}
+
+/// A token is good for one audience and one set of scopes, so a delegation that
+/// asks for others is a new exchange, and each then has its own entry.
+#[tokio::test]
+async fn another_audience_or_scope_is_another_exchange() {
+    let idp = Arc::new(ScriptedIdp::new());
+    let mgr = build_manager(&idp, Some(cache_on(&["user"]))).await;
+    let asks = || {
+        let base = payload_for("alice-token");
+        [
+            base.clone(),
+            base.clone().with_target_audience("https://pay.example.com"),
+            base.clone()
+                .with_required_permissions(vec!["write:compensation".to_owned()]),
+            base.with_required_permissions(vec![
+                "read:compensation".to_owned(),
+                "write:compensation".to_owned(),
+            ]),
+        ]
+    };
+
+    for expected in ["mint", "cache"] {
+        for ask in asks() {
+            let (_, source) = delegate(&mgr, ask).await;
+            assert_eq!(source, expected);
+        }
+    }
+    assert_eq!(idp.calls(), 4);
 }
 
 /// A subject mode the operator did not list is not cached, even with the

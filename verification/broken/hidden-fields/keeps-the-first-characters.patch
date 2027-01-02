@@ -1,0 +1,13 @@
+Breaks: result@ == masked(original@, keep_last as nat)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -183,7 +183,7 @@
+             let whole = masked(original@, keep_last as nat);
+             assert(whole.take(it.index@ + 1) == whole.take(it.index@ as int).push(whole[it.index@ as int]));
+         }
+-        result.push(if result.len() < hidden {
++        result.push(if result.len() >= keep_last {
+             '*'
+         } else {
+             *character

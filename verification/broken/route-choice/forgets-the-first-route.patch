@@ -1,0 +1,13 @@
+Breaks: best is None ==> forall|i: int| 0 <= i < next
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -140,7 +140,7 @@
+     proof_decl! {
+         let ghost mut at: int = 0;
+     }
+-    let mut next = 0;
++    let mut next = routes.len().min(1);
+     #[cfg_attr(verus, verus_spec(
+         invariant
+             next <= routes.len(),

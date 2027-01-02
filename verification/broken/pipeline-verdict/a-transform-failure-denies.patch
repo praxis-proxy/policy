@@ -1,0 +1,13 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1397,7 +1397,7 @@
+                 }
+                 action = PluginAction::Error(failure.record.clone());
+                 if let Some(violation) =
+-                    settle_failure(entry, &failure, can_block, phase_label, errors)
++                    settle_failure(entry, &failure, true, phase_label, errors)
+                 {
+                     decisions.record(plugin_name, phase, action);
+                     return Some(violation);

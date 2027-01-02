@@ -1,0 +1,13 @@
+Breaks: a_value_counts_only_in_its_own_part
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -383,7 +383,7 @@
+         // a rendered value carries request data.
+         narrowing: payload.route_attenuation().map(|att| Narrowing {
+             capabilities: set(&att.capabilities),
+-            actions: set(&att.actions),
++            actions: set(&att.capabilities),
+             ttl_seconds: att.ttl_seconds,
+         }),
+     };

@@ -1,0 +1,13 @@
+Breaks: a_list_with_a_number_that_may_be_rounded_is_noted
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -180,7 +180,7 @@
+                         set.insert(s.clone());
+                     },
+                     Value::Number(n) => {
+-                        rounded |= may_be_rounded(n);
++                        rounded = may_be_rounded(n);
+                         set.insert(number_text(n));
+                     },
+                     Value::Bool(b) => {

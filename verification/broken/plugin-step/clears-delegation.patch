@@ -1,0 +1,12 @@
+Breaks: delegation_after_step(
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -152,6 +152,7 @@
+         },
+         _ => Ok(false),
+     };
++    current.0.delegation = None;
+     if grants.publish_session {
+         current.0.security = publish_session(current.0.security.take(), returned.session);
+     }

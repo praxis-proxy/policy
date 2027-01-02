@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -545,7 +545,7 @@
+     if let Some(ref client) = security.client {
+         let client_policy = slot_policy(SlotName::SecurityClient);
+         if has_read_access(&client_policy, capabilities) {
+-            filtered.client = Some(client.clone());
++            filtered.client = Some(super::security::ClientExtension { client_id: client.client_id.clone(), ..Default::default() });
+         }
+     }
+ 

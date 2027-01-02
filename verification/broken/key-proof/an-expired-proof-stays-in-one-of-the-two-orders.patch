@@ -1,0 +1,12 @@
+Breaks: final(self).is_consistent(),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -382,7 +382,6 @@
+             return Use::StoreIsFull;
+         }
+         self.held.add(&id.0);
+-        file(&mut self.by_expiry, until, &id);
+         self.until.insert(id, until);
+         Use::First
+     }

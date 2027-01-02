@@ -1,0 +1,13 @@
+Breaks: a_field_that_a_plugin_removes_stays_removed
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -863,7 +863,7 @@
+             Ok(Some(value)) => FieldAfterPlugins::Holds(value),
+             // The whole value cannot be removed, and may not be read this way.
+             Ok(None) if !location.path.is_empty() && payload.as_any().is::<MessagePayload>() => {
+-                FieldAfterPlugins::Removed
++                FieldAfterPlugins::Unknown
+             },
+             Ok(None) | Err(_) => FieldAfterPlugins::Unknown,
+         }

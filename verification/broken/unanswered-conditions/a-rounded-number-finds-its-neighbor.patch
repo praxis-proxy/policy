@@ -1,0 +1,13 @@
+Breaks: a_bracket_group_takes_a_value_that_can_be_looked_up_exactly
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -314,7 +314,7 @@
+         AttributeValue::Int(i) => Some(Cow::Owned(i.to_string())),
+         AttributeValue::Bool(b) => Some(Cow::Owned(b.to_string())),
+         // Adding zero turns `-0`, which would look for an entry `-0`, into `0`.
+-        AttributeValue::Float(f) if f.abs() < TWO_TO_THE_53 => {
++        AttributeValue::Float(f) if f.abs() <= TWO_TO_THE_53 => {
+             Some(Cow::Owned((f + 0.0).to_string()))
+         },
+         AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,

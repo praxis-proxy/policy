@@ -1,0 +1,13 @@
+Breaks: the_older_age_is_the_greater_one
+
+--- a/crates/ppe-core/src/extensions/update/plumbing.rs
++++ b/crates/ppe-core/src/extensions/update/plumbing.rs
+@@ -38,7 +38,7 @@
+         age == older_of(standing, returned),
+ ))]
+ pub(super) fn older(standing: f64, returned: f64) -> f64 {
+-    if returned > standing {
++    if returned < standing {
+         returned
+     } else {
+         standing

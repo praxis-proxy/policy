@@ -1,0 +1,13 @@
+Breaks: omitting_all_fields_is_refused_where_some_are_read_only
+
+--- a/crates/ppe-apl-runtime/src/envelope_checks.rs
++++ b/crates/ppe-apl-runtime/src/envelope_checks.rs
+@@ -218,7 +218,7 @@
+     field
+         .stages
+         .iter()
+-        .any(|stage| matches!(stage, Stage::Omit))
++        .all(|stage| matches!(stage, Stage::Omit))
+         && field
+             .field
+             .split('.')

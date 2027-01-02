@@ -1,0 +1,13 @@
+Breaks: the_narrower_of_two_model_patterns_is_kept
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -322,7 +322,7 @@
+     // that character with a `*` of its own, which takes any other text as well.
+     let covered = |pattern: &String, by: &[String]| by.iter().any(|glob| glob_match(glob, pattern));
+     let mut kept = union(a, b);
+-    kept.retain(|pattern| covered(pattern, a) && covered(pattern, b));
++    kept.retain(|pattern| covered(pattern, a) || covered(pattern, b));
+     Some(kept)
+ }
+ 

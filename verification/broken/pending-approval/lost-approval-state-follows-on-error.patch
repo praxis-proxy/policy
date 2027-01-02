@@ -1,0 +1,13 @@
+Breaks: unavailable_approval_state_halts_at_every_operation
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1372,7 +1372,7 @@
+         let reason = format!("elicitation {op} failed: {error}");
+         if matches!(
+             error,
+-            ElicitationError::StoreUnavailable { .. } | ElicitationError::Rejected { .. }
++            ElicitationError::Rejected { .. }
+         ) {
+             EffectOutcome::Halt(Decision::Deny {
+                 reason: Some(reason),

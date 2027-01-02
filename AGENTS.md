@@ -86,6 +86,13 @@ tests/          suites, second test pass only
   resilience    dependency failure, concurrency
   security      adversarial inputs
   utils         reference host, scripted IdP, fixtures
+
+verification/   proofs, see its README.md
+  verus         tools that run the proofs
+  dispatch-checker  compares a recorded call with what
+                    PPE allowed (own workspace)
+  models        TLA+ model of session labels
+  broken        broken versions that must be rejected
 ```
 
 **Dependency flow:**

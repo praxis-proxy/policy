@@ -1,0 +1,13 @@
+Breaks: value is None ==> fed(*final(self)) == fed(*old(self)) + narrowed(None)
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -201,7 +201,7 @@
+     ))]
+     fn narrowing(&mut self, value: Option<&Narrowing<'_>>) {
+         match value {
+-            None => self.tag(0),
++            None => {},
+             Some(narrowing) => {
+                 self.tag(1);
+                 self.limits(narrowing);

@@ -1,0 +1,16 @@
+Breaks: a_write_token_is_neither_needed_nor_enough
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -101,7 +101,10 @@
+             grants == grants_of(*plugin),
+     ))]
+     pub(crate) fn of(plugin: &PluginRef) -> Self {
+-        granted(plugin.is_framework_registered(), plugin.capabilities())
++        Self {
++            write_headers: declares(&plugin.plugin().config().capabilities, "write_headers"),
++            ..granted(plugin.is_framework_registered(), plugin.capabilities())
++        }
+     }
+ }
+ 

@@ -1,0 +1,17 @@
+Breaks: a_name_does_not_make_a_plugin_a_framework_handler
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -101,7 +101,11 @@
+             grants == grants_of(*plugin),
+     ))]
+     pub(crate) fn of(plugin: &PluginRef) -> Self {
+-        granted(plugin.is_framework_registered(), plugin.capabilities())
++        granted(
++            plugin.is_framework_registered()
++                || plugin.mode() == crate::plugin::PluginMode::Transform,
++            plugin.capabilities(),
++        )
+     }
+ }
+ 

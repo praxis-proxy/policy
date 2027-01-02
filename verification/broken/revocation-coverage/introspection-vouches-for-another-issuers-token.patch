@@ -1,0 +1,13 @@
+Breaks: a_recorded_issuer_outranks_the_one_a_jwt_names
+
+--- a/crates/builtins/src/plugins/oauth_introspection/checker.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/checker.rs
+@@ -47,7 +47,7 @@
+             .inbound_tokens
+             .get(&slot.token_role())?;
+         let ours = match token.issuer.as_deref() {
+-            Some(recorded) => recorded == self.settings.issuer,
++            Some(_) => true,
+             None => {
+                 matches!(token.kind, TokenKind::Jwt | TokenKind::SpiffeJwt)
+                     && unverified_jwt_issuer(&token.token).as_deref()

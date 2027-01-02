@@ -1,0 +1,30 @@
+Breaks: a_step_whose_plugin_serves_another_context_denies_with_the_remedy
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -483,20 +483,11 @@
+             DispatchPhase::Pre => HookPhase::Pre,
+             DispatchPhase::Post => HookPhase::Post,
+         };
+-        let entry = resolved
+-            .pick_entry(H::NAME, request_entity_type.as_deref(), dispatch_phase)
+-            .ok_or_else(|| {
+-                PluginError::Dispatch(format!(
+-                    "plugin '{plugin_name}' has no hook matching dispatch \
+-                     context (family={}, entity_type={:?}, phase={:?}); declared hooks: {:?}; \
+-                     move the step to a route whose context the plugin serves, \
+-                     or use a plugin with a hook for this context",
+-                    H::NAME,
+-                    request_entity_type,
+-                    dispatch_phase,
+-                    resolved.entries_by_hook.keys().collect::<Vec<_>>(),
+-                ))
+-            })?;
++        let Some(entry) =
++            resolved.pick_entry(H::NAME, request_entity_type.as_deref(), dispatch_phase)
++        else {
++            return Ok(PluginOutcome::allow());
++        };
+ 
+         // Snapshot the current payload + extensions — `invoke_entries`
+         // consumes by-value, so we clone for the call and keep the

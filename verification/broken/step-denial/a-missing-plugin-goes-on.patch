@@ -1,0 +1,12 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -959,6 +959,7 @@
+                         deny @ Decision::Deny { .. } => EffectOutcome::Halt(deny),
+                     }
+                 },
++                Err(crate::step::PluginError::NotFound(_)) => EffectOutcome::Continue,
+                 Err(e) => EffectOutcome::Halt(Decision::Deny {
+                     reason: Some(format!("plugin `{name}` error: {e}")),
+                     rule_source: format!("plugin:{name}"),

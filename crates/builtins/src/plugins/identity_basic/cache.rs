@@ -3,10 +3,10 @@
 
 // Reuse of a delegating directory's answers.
 //
-// The shape is the api-key cache's: positives and negatives in separate maps
-// with separate ceilings, failures never cached, and a full map refusing a new
-// entry rather than evicting a live one. It is a parallel implementation
-// because that cache is written against `KeyDirectory`.
+// The shape is the api-key cache's: positives and negatives on separate shelves
+// with separate ceilings, failures never cached, and a full shelf refusing a new
+// entry rather than evicting a live one. Both use `crate::shelf`. The rest is
+// separate because that cache is written against `KeyDirectory`.
 //
 // The key is where it diverges. That cache keys on a bare SHA-256 of the
 // credential, which is sound for high-entropy API keys. A bare digest of
@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 use super::BasicCredential;
 use super::directory::{CredentialDirectory, DirectoryError, UserRecord};
 use super::failure_limit::RecoveryLease;
+use crate::shelf::{Digest, Shelf, live_answer};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -108,11 +109,11 @@ impl CacheConfig {
 #[derive(Debug)]
 pub struct CachingDirectory {
     config: CacheConfig,
-    hits: RwLock<Shelf>,
-    in_flight: Mutex<HashMap<[u8; 32], InFlight>>,
+    hits: RwLock<Shelf<UserRecord>>,
+    in_flight: Mutex<HashMap<Digest, InFlight>>,
     inner: Arc<dyn CredentialDirectory>,
     key: MacKey,
-    misses: RwLock<Shelf>,
+    misses: RwLock<Shelf<()>>,
     started: Instant,
 }
 
@@ -130,11 +131,11 @@ impl CachingDirectory {
             .map_err(|e| format!("could not draw the cache-key secret: {e}"))?;
         Ok(Self {
             config,
-            hits: RwLock::new(Shelf::default()),
+            hits: RwLock::new(Shelf::new()),
             in_flight: Mutex::new(HashMap::new()),
             inner,
             key: MacKey(secret),
-            misses: RwLock::new(Shelf::default()),
+            misses: RwLock::new(Shelf::new()),
             started: Instant::now(),
         })
     }
@@ -145,7 +146,7 @@ impl CachingDirectory {
     }
 
     /// The cache key for a credential: a keyed MAC, never the credential.
-    fn key_of(&self, credential: &BasicCredential) -> Result<[u8; 32], DirectoryError> {
+    fn key_of(&self, credential: &BasicCredential) -> Result<Digest, DirectoryError> {
         credential.password().verify_with(|password| {
             let user_id = credential.user_id().as_bytes();
             let mut input = Zeroizing::new(Vec::with_capacity(
@@ -192,13 +193,14 @@ impl CredentialDirectory for CachingDirectory {
     ) -> Result<Option<UserRecord>, DirectoryError> {
         let key = self.key_of(credential)?;
 
-        if let Some(entry) = get(&self.hits, &key, || self.now_ms()) {
-            return Ok(entry.record);
-        }
-        if self.config.negative_ttl_secs > 0
-            && let Some(entry) = get(&self.misses, &key, || self.now_ms())
+        if let Some(record) = live_answer(&self.hits, &key, || self.now_ms())
+            && !is_past_expiry(&record)
         {
-            return Ok(entry.record);
+            return Ok(Some(record));
+        }
+        let negative_ttl_ms = self.config.negative_ttl_secs.saturating_mul(1000);
+        if negative_ttl_ms > 0 && live_answer(&self.misses, &key, || self.now_ms()).is_some() {
+            return Ok(None);
         }
 
         let pending = Pending::begin(&self.in_flight, key);
@@ -212,13 +214,14 @@ impl CredentialDirectory for CachingDirectory {
 
         let Some(record) = &answer else {
             pending.record_refusal();
-            if self.config.negative_ttl_secs > 0 {
-                put(
-                    &self.misses,
+            if negative_ttl_ms > 0
+                && let Ok(mut misses) = self.misses.write()
+            {
+                misses.put(
                     self.config.max_negative_entries,
                     key,
-                    stored_at.saturating_add(self.config.negative_ttl_secs.saturating_mul(1000)),
-                    None,
+                    (),
+                    negative_ttl_ms,
                     stored_at,
                 );
             }
@@ -242,14 +245,15 @@ impl CredentialDirectory for CachingDirectory {
             tracing::debug!("acceptance not cached: a newer refusal was seen");
             return Ok(answer);
         }
-        put(
-            &self.hits,
-            self.config.max_entries,
-            key,
-            stored_at.saturating_add(lifetime_ms),
-            Some(record),
-            stored_at,
-        );
+        if let Ok(mut hits) = self.hits.write() {
+            hits.put(
+                self.config.max_entries,
+                key,
+                record.clone(),
+                lifetime_ms,
+                stored_at,
+            );
+        }
         drop(table);
         Ok(answer)
     }
@@ -312,14 +316,14 @@ struct InFlight {
 /// One lookup's place in the in-flight table, released on drop so a failed
 /// or cancelled lookup does not leave its key behind.
 struct Pending<'a> {
-    key: [u8; 32],
+    key: Digest,
     /// The key's refusal count when this lookup began.
     refusals_at_start: u64,
-    table: &'a Mutex<HashMap<[u8; 32], InFlight>>,
+    table: &'a Mutex<HashMap<Digest, InFlight>>,
 }
 
 impl<'a> Pending<'a> {
-    fn begin(table: &'a Mutex<HashMap<[u8; 32], InFlight>>, key: [u8; 32]) -> Self {
+    fn begin(table: &'a Mutex<HashMap<Digest, InFlight>>, key: Digest) -> Self {
         let mut held = lock(table);
         let entry = held.entry(key).or_default();
         entry.lookups = entry.lookups.saturating_add(1);
@@ -332,7 +336,7 @@ impl<'a> Pending<'a> {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'a, HashMap<[u8; 32], InFlight>> {
+    fn lock(&self) -> MutexGuard<'a, HashMap<Digest, InFlight>> {
         lock(self.table)
     }
 
@@ -343,7 +347,7 @@ impl<'a> Pending<'a> {
     }
 
     /// Whether a refusal for this key came back after this lookup began.
-    fn refused_since_began(&self, table: &HashMap<[u8; 32], InFlight>) -> bool {
+    fn refused_since_began(&self, table: &HashMap<Digest, InFlight>) -> bool {
         table
             .get(&self.key)
             .is_some_and(|entry| entry.refusals != self.refusals_at_start)
@@ -360,33 +364,6 @@ impl Drop for Pending<'_> {
             }
         }
     }
-}
-
-/// One map of cached answers.
-#[derive(Debug)]
-struct Shelf {
-    entries: HashMap<[u8; 32], Entry>,
-    /// No later than the earliest `expires_at_ms` held, so a full shelf with
-    /// nothing expired yet refuses an entry without sweeping every one.
-    soonest_expiry_ms: u64,
-}
-
-impl Default for Shelf {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            soonest_expiry_ms: u64::MAX,
-        }
-    }
-}
-
-/// One cached answer.
-#[derive(Clone, Debug)]
-struct Entry {
-    /// Milliseconds since the cache was built, after which this is stale.
-    expires_at_ms: u64,
-    /// `None` for a credential the directory refused.
-    record: Option<UserRecord>,
 }
 
 // -----------------------------------------------------------------------------
@@ -416,112 +393,96 @@ fn lifetime_within_expiry(ttl_ms: u64, record: &UserRecord) -> Option<u64> {
         .map(|ms| ms.min(ttl_ms))
 }
 
-/// A live entry for `key`, if there is one.
+/// Whether the wall clock has passed the record's own expiry.
 ///
-/// Expired entries are left for `put` to clear, so a read never takes the
-/// write lock. The record's own expiry is checked against the wall clock as
-/// well as the monotonic deadline: a forward clock step can pass it first,
-/// and the next request must then ask the service again. `now_ms` is read
-/// only once the guard is held, so a wait for the lock cannot serve an entry
-/// past its deadline.
-fn get(map: &RwLock<Shelf>, key: &[u8; 32], now_ms: impl Fn() -> u64) -> Option<Entry> {
-    let guard = map.read().ok()?;
-    let now = now_ms();
-    let entry = guard.entries.get(key)?;
-    let record_live = entry
-        .record
-        .as_ref()
-        .and_then(|record| record.expires_at)
-        .is_none_or(|expires_at| expires_at > Utc::now());
-    (entry.expires_at_ms > now && record_live).then(|| entry.clone())
-}
-
-/// Store `record` until `expires_at_ms`, unless the map is full of live
-/// entries.
-fn put(
-    map: &RwLock<Shelf>,
-    capacity: usize,
-    key: [u8; 32],
-    expires_at_ms: u64,
-    record: Option<&UserRecord>,
-    now: u64,
-) {
-    let Ok(mut guard) = map.write() else {
-        return;
-    };
-    let shelf = &mut *guard;
-    if shelf.entries.len() >= capacity && !shelf.entries.contains_key(&key) {
-        if now < shelf.soonest_expiry_ms {
-            return;
-        }
-        shelf.entries.retain(|_, held| held.expires_at_ms > now);
-        shelf.soonest_expiry_ms = shelf
-            .entries
-            .values()
-            .map(|held| held.expires_at_ms)
-            .min()
-            .unwrap_or(u64::MAX);
-        if shelf.entries.len() >= capacity {
-            // Uncached rather than evicting an entry in use, so a flood
-            // cannot displace real traffic.
-            return;
-        }
-    }
-    shelf.soonest_expiry_ms = shelf.soonest_expiry_ms.min(expires_at_ms);
-    shelf.entries.insert(
-        key,
-        Entry {
-            expires_at_ms,
-            record: record.cloned(),
-        },
-    );
+/// Checked as well as the entry's deadline, which is on the monotonic clock: a
+/// forward clock step can pass this one first, and the next request must then
+/// ask the service again.
+fn is_past_expiry(record: &UserRecord) -> bool {
+    record
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= Utc::now())
 }
 
 /// The in-flight table. Its entries are plain counters left consistent by
 /// every critical section, so a poisoned lock is still safe to use.
-fn lock(table: &Mutex<HashMap<[u8; 32], InFlight>>) -> MutexGuard<'_, HashMap<[u8; 32], InFlight>> {
+fn lock(table: &Mutex<HashMap<Digest, InFlight>>) -> MutexGuard<'_, HashMap<Digest, InFlight>> {
     table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::{Mutex, RwLock};
+    use std::sync::{Arc, Mutex};
 
     use chrono::{TimeDelta, Utc};
 
-    use super::{Entry, Pending, Shelf, get, put};
+    use praxis_policy_core::http_testing::{FakeTransport, granting};
+
+    use super::{CacheConfig, CachingDirectory, CredentialDirectory as _, Pending, is_past_expiry};
+    use crate::plugins::identity_basic::credential::decode_basic;
     use crate::plugins::identity_basic::directory::{StoredVerifier, UserRecord};
+    use crate::plugins::identity_basic::http_directory::HttpUserDirectory;
 
     #[test]
-    fn a_read_refuses_a_record_the_wall_clock_has_passed() {
-        let expired = UserRecord::new(
+    fn a_record_the_wall_clock_has_passed_is_past_its_expiry() {
+        let expiring = |expires_at| {
+            UserRecord::new(
+                HashMap::new(),
+                StoredVerifier::Delegated { valid: true },
+                expires_at,
+            )
+        };
+        let passed = Some(Utc::now() - TimeDelta::seconds(1));
+        let ahead = Some(Utc::now() + TimeDelta::seconds(60));
+
+        assert!(
+            is_past_expiry(&expiring(passed)),
+            "an expiry behind the clock has passed"
+        );
+        assert!(
+            !is_past_expiry(&expiring(ahead)) && !is_past_expiry(&expiring(None)),
+            "one ahead of it, or none at all, has not"
+        );
+    }
+
+    /// The deadline is cut to the record's expiry when it is stored, so only a
+    /// clock that jumped forward leaves a passed record on the shelf.
+    #[tokio::test]
+    async fn a_cached_record_the_wall_clock_has_passed_is_asked_for_again() {
+        let transport =
+            Arc::new(FakeTransport::new().json("verify.example", 200, r#"{"valid": true}"#));
+        let services = granting(Arc::clone(&transport));
+        let backend = serde_json::from_value(serde_json::json!({
+            "url": "https://verify.example/check"
+        }))
+        .unwrap();
+        let cache = CachingDirectory::new(
+            Arc::new(HttpUserDirectory::new(backend).unwrap()),
+            serde_json::from_value::<CacheConfig>(serde_json::json!({ "ttl_secs": 60 })).unwrap(),
+        )
+        .unwrap();
+        // "alice:pw"
+        let alice = decode_basic("YWxpY2U6cHc=".to_owned(), 64, 64)
+            .ok()
+            .unwrap();
+        let passed = UserRecord::new(
             HashMap::new(),
             StoredVerifier::Delegated { valid: true },
             Some(Utc::now() - TimeDelta::seconds(1)),
         );
-        let shelf = RwLock::new(Shelf::default());
-        put(&shelf, 4, [1; 32], 60_000, Some(&expired), 0);
+        let key = cache.key_of(&alice).unwrap();
+        cache
+            .hits
+            .write()
+            .unwrap()
+            .put(10, key, passed, 60_000, cache.now_ms());
 
-        assert!(
-            get(&shelf, &[1; 32], || 10).is_none(),
-            "a record past its own expiry must miss while its monotonic deadline is ahead"
-        );
-    }
+        let answer = cache.lookup(&alice, &services).await.unwrap().unwrap();
 
-    #[test]
-    fn a_read_takes_its_clock_after_the_guard() {
-        let shelf = RwLock::new(Shelf::default());
-        put(&shelf, 4, [1; 32], 100, None, 0);
-
-        assert!(
-            get(&shelf, &[1; 32], || 99).is_some(),
-            "an entry before its deadline is live"
-        );
-        assert!(
-            get(&shelf, &[1; 32], || 100).is_none(),
-            "the deadline is judged on the clock read under the guard"
-        );
+        assert_eq!(transport.call_count(), 1, "the service was asked again");
+        assert_eq!(answer.expires_at, None, "and its answer was used");
     }
 
     #[test]
@@ -565,38 +526,6 @@ mod tests {
         assert!(
             table.lock().is_ok_and(|held| held.is_empty()),
             "no key is held once nothing is waiting"
-        );
-    }
-
-    #[test]
-    fn a_full_shelf_sweeps_only_once_an_entry_can_have_expired() {
-        let shelf = RwLock::new(Shelf::default());
-        put(&shelf, 2, [1; 32], 100, None, 0);
-        put(&shelf, 2, [2; 32], 200, None, 0);
-
-        put(&shelf, 2, [3; 32], 300, None, 50);
-        assert!(
-            shelf
-                .read()
-                .is_ok_and(|guard| !guard.entries.contains_key(&[3; 32])),
-            "a full shelf with nothing expired refuses the newcomer"
-        );
-
-        put(&shelf, 2, [3; 32], 300, None, 150);
-        let held = shelf.read().map(|guard| {
-            (
-                guard.entries.contains_key(&[1; 32]),
-                guard
-                    .entries
-                    .get(&[3; 32])
-                    .map(|entry: &Entry| entry.expires_at_ms),
-                guard.soonest_expiry_ms,
-            )
-        });
-        assert!(
-            matches!(held, Ok((false, Some(300), 200))),
-            "the sweep drops the expired entry, admits the newcomer and records the next \
-             expiry, got {held:?}"
         );
     }
 }

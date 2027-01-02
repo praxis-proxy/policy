@@ -1,0 +1,13 @@
+Breaks: a_concurrent_plugin_whose_task_is_lost_denies
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1654,7 +1654,7 @@
+                     // Cancelled because another branch short-circuited the
+                     // phase: an intentional abort, not a crash.
+                     BranchOutcome::Aborted => Ending::Cancelled,
+-                    BranchOutcome::Lost => Ending::Lost,
++                    BranchOutcome::Lost => Ending::Allowed,
+                 };
+                 (ending, on_error)
+             })

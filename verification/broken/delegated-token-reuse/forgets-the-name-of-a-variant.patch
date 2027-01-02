@@ -1,0 +1,13 @@
+Breaks: fed(*final(self)) == fed(*old(self)) + variant(value)
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -113,7 +113,7 @@
+     ))]
+     fn variant(&mut self, value: Variant<'_>) {
+         self.tag(value.number);
+-        self.optional(value.name);
++        self.optional(None);
+         #[cfg(verus)]
+         proof! { a_sum_can_be_regrouped(); }
+     }

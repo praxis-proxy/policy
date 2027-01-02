@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::constraint::StringSetSpec;
 
+mod layering;
+
 /// Comparison operators in DSL predicates.
 ///
 /// `In` / `NotIn` are intentionally absent: the DSL spec has them as
@@ -759,69 +761,6 @@ impl CompiledRoute {
         }
         names
     }
-
-    /// Apply a more-specific policy layer on top of this one. Used by
-    /// orchestrators (praxis-policy-apl-runtime's visitor) to stack the unified-config
-    /// hierarchy least-to-most-specific:
-    ///
-    /// ```text
-    /// effective = CompiledRoute::default()
-    /// effective.apply_layer(global_block)
-    /// effective.apply_layer(default_block)
-    /// effective.apply_layer(tag_block)
-    /// effective.apply_layer(route_block)
-    /// ```
-    ///
-    /// Each call adds the parameter on top of what's already there;
-    /// `more_specific` wins on collisions because it represents a
-    /// later/narrower layer in the inheritance chain.
-    ///
-    /// Merge semantics:
-    /// - **`pre_invocation` / `post_invocation`**: `more_specific`'s steps append
-    ///   *after* self's. Earlier layers run first — globals deny before
-    ///   route-specific rules get a chance.
-    /// - **`args` / `result`**: per-field; if both layers declare the
-    ///   same field, `more_specific`'s rule replaces self's. Fields
-    ///   only in self stay and run first; those of `more_specific` follow.
-    /// - **`plugin_overrides`**: `HashMap` merge; `more_specific` wins
-    ///   on key collisions, otherwise prefix's entries fill gaps.
-    ///
-    /// `self.route_key` is preserved — `apply_layer` doesn't overwrite
-    /// identity, just policy content.
-    pub fn apply_layer(&mut self, more_specific: CompiledRoute) {
-        // pre/post-invocation: more_specific's steps append AFTER self.
-        // Order of accumulated calls = order of evaluation.
-        self.pre_invocation.extend(more_specific.pre_invocation);
-        self.post_invocation.extend(more_specific.post_invocation);
-
-        // args: more_specific wins on field collision — drop any self.args
-        // entries the new layer redefines, then push the new layer's.
-        let ms_fields: std::collections::HashSet<String> =
-            more_specific.args.iter().map(|f| f.field.clone()).collect();
-        self.args.retain(|f| !ms_fields.contains(&f.field));
-        self.args.extend(more_specific.args);
-
-        // result: same shape as args.
-        let ms_result_fields: std::collections::HashSet<String> = more_specific
-            .result
-            .iter()
-            .map(|f| f.field.clone())
-            .collect();
-        self.result.retain(|f| !ms_result_fields.contains(&f.field));
-        self.result.extend(more_specific.result);
-
-        // plugin_overrides: HashMap::extend overwrites on key collision,
-        // which is exactly the more_specific-wins semantic.
-        self.plugin_overrides.extend(more_specific.plugin_overrides);
-
-        // response: deliberately NOT layered. A custom denial response is
-        // scope-local — the entity-less HTTP handler carries the `global`
-        // block directly, and an entity route carries only its own
-        // `response:`. Propagating it here let a `global` catch-all
-        // `denyWith` leak onto every inherited entity (MCP tool / llm /
-        // prompt / resource) denial with no way to opt back out. Callers
-        // set `response` explicitly at the scope that owns it.
-    }
 }
 
 #[cfg(test)]
@@ -1022,6 +961,13 @@ mod tests {
             },
             source: "default.args.trace_id".into(),
         });
+        effective.args.push(FieldRule {
+            field: "note".into(),
+            pipeline: Pipeline {
+                stages: vec![Stage::Type(TypeCheck::Str)],
+            },
+            source: "default.args.note".into(),
+        });
 
         // Layer route (more specific) on top — it redefines `id`.
         let mut route_layer = CompiledRoute::new("ignored");
@@ -1035,7 +981,9 @@ mod tests {
 
         effective.apply_layer(route_layer);
 
-        assert_eq!(effective.args.len(), 2);
+        // The inherited rules keep their order, and the route's come after.
+        let fields: Vec<&str> = effective.args.iter().map(|f| f.field.as_str()).collect();
+        assert_eq!(fields, ["trace_id", "note", "id"]);
         // `id` is now the route's (Uuid), not the default's (Str).
         let id_rule = effective.args.iter().find(|f| f.field == "id").unwrap();
         assert!(matches!(

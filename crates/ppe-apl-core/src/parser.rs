@@ -4574,6 +4574,59 @@ parallel:
         assert!(format!("{err}").contains("mutation"));
     }
 
+    /// The evaluator drops what these do in a branch, a pending approval
+    /// included, so none may be there at any depth.
+    #[test]
+    fn parallel_rejects_every_effect_that_a_branch_would_lose() {
+        for step in [
+            "\"args.ssn | redact\"",
+            "\"delegate(workday)\"",
+            "\"fetch(account)\"",
+            "\"require_approval(manager, from: 'alice@corp.com')\"",
+            "\"confirm(manager, from: 'alice@corp.com')\"",
+        ] {
+            let err = parse_step_yaml(&format!("parallel: [allow, {step}]")).unwrap_err();
+            assert_rejected(err, "mutation");
+
+            let effect = || {
+                let value = serde_yaml::from_str(step).unwrap();
+                vec![parse_effect_value(&value, "test").unwrap()]
+            };
+            let call = || PdpCall {
+                dialect: PdpDialect::Cel,
+                args: serde_yaml::Value::Null,
+            };
+            for branch in [
+                Effect::Sequential(effect()),
+                Effect::Parallel(effect()),
+                Effect::When {
+                    condition: Expression::Always,
+                    body: effect(),
+                    source: "test".into(),
+                },
+                Effect::WhenPdp {
+                    call: call(),
+                    body: effect(),
+                    source: "test".into(),
+                },
+                Effect::Pdp {
+                    call: call(),
+                    on_allow: effect(),
+                    on_deny: vec![],
+                },
+                Effect::Pdp {
+                    call: call(),
+                    on_allow: vec![],
+                    on_deny: effect(),
+                },
+            ] {
+                let block = Effect::Parallel(vec![Effect::Allow, branch]);
+                let err = block.validate_parallel_purity().unwrap_err();
+                assert!(err.contains("mutation"), "{block:?}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn sequential_allows_mutations() {
         // The escape valve — Sequential lets mutations through.

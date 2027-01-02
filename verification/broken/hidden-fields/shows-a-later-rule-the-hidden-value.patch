@@ -1,0 +1,15 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -291,8 +291,9 @@
+         let Some(mut fields) = plugins.take_plugin_edits(phase, added).await? else {
+             return Ok(false);
+         };
++        fields = std::convert::identity(fields);
+         let edits = self
+-            .hide_again(&mut fields, &[], true)
++            .hide_again(&mut fields.clone(), &[], true)
+             .map_err(|refusal| refusal.deny(source))?;
+         for edit in &edits {
+             plugins

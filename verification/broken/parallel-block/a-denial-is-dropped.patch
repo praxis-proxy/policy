@@ -1,0 +1,13 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1693,7 +1693,7 @@
+                     if first_halt.is_none()
+                         && let EffectOutcome::Halt(d) = effect_outcome
+                     {
+-                        first_halt = Some(d);
++                        drop(d);
+                     }
+                 },
+                 BranchOutcome::Aborted => {

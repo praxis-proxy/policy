@@ -1,0 +1,13 @@
+Breaks: a_narrow_baseline_does_not_split_a_session
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -233,7 +233,7 @@
+             SessionStoreError::Backend("session id hashing failed".to_owned())
+         };
+         let resolved =
+-            crate::session_resolver::resolve_session(identified).map_err(crypto_failed)?;
++            crate::session_resolver::resolve_session(&extensions).map_err(crypto_failed)?;
+         // What audit may record: an opaque digest of the key and its tier.
+         // The key itself stays inside this invoker.
+         let resolved_session = match &resolved {

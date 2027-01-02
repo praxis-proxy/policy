@@ -1,0 +1,13 @@
+Breaks: an_accepted_change_reaches_every_later_step_and_the_host
+
+--- a/crates/ppe-core/src/delegation/payload.rs
++++ b/crates/ppe-core/src/delegation/payload.rs
+@@ -647,6 +647,8 @@
+     pub fn apply_to_extensions(&self, mut ext: Extensions) -> Extensions {
+         if let Some(ref token) = self.delegated_token {
+             use crate::extensions::raw_credentials::DelegationKey;
++            ext.http = None;
++            ext.custom = None;
+ 
+             let subject_id = ext
+                 .security

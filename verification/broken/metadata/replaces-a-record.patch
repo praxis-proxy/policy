@@ -1,0 +1,13 @@
+Breaks: keeps == (current is Some ==>
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -340,7 +340,7 @@
+     returned: Option<&Arc<MetadataExtension>>,
+ ) -> bool {
+     match (current, returned) {
+-        (Some(current), Some(returned)) => current.is_kept_by(returned),
++        (Some(_), Some(_)) => true,
+         (Some(_), None) => false,
+         (None, _) => true,
+     }

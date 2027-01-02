@@ -1,0 +1,13 @@
+Breaks: can_block ==> (ruling is Halt <==> !permits_or_cancelled(ending, on_error))
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -69,7 +69,7 @@
+ pub(super) fn rule(ending: Ending, on_error: OnError, can_block: bool) -> Ruling {
+     match ending {
+         Ending::Allowed | Ending::Cancelled => Ruling::Proceed,
+-        Ending::Denied if can_block => Ruling::Halt,
++        Ending::Denied if can_block && matches!(on_error, OnError::Fail) => Ruling::Halt,
+         Ending::Denied => Ruling::Proceed,
+         // Under every `on_error`, since nobody knows what it would have decided.
+         Ending::Lost if can_block => Ruling::Halt,

@@ -1,0 +1,13 @@
+Breaks: result ==> now < stored.expires_at && is_the_same_use(*self, *stored),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -249,7 +249,7 @@
+             thumbprint,
+         } = stored;
+ 
+-        now < *expires_at
++        now <= *expires_at
+             && *ath == self.ath
+             && same_binding(binding, &self.binding)
+             && *htm == self.htm

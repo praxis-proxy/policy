@@ -61,6 +61,10 @@ help:
 	@echo "  test-integration  Integration, resilience and security suites"
 	@echo "  test-resilience   Resilience suite (dependency failure, concurrency)"
 	@echo "  test-security     Security suite (adversarial inputs)"
+	@echo "  test-verification Test the proof tools and the dispatch checker"
+	@echo "  prove             Prove the contracts with Verus (advisory)"
+	@echo "  prove-broken      Check that broken versions are rejected (slow, not CI)"
+	@echo "  check-session-model  Check the session label model with TLC (needs Java, not CI)"
 	@echo "  test-tsan         Engine concurrency stress under ThreadSanitizer (nightly)"
 	@echo "  bench-pdp-cache   PDP and metadata cache hit vs miss (on demand, not CI)"
 	@echo ""
@@ -82,6 +86,7 @@ help:
 	@echo ""
 	@echo "Setup:"
 	@echo "  setup-hooks       Install git pre-commit hook"
+	@echo "  setup-verus       Install Verus under target/, for make prove"
 	@echo ""
 	@echo "CI:"
 	@echo "  ci                What CI runs: lint + test"
@@ -427,6 +432,12 @@ setup-hooks:
 	@git config core.hooksPath .hooks
 	@echo "pre-commit hook installed"
 
+# Verus and its own Rust toolchain, under target/verus-tools. Only `make prove`
+# and `make prove-broken` need them.
+.PHONY: setup-verus
+setup-verus:
+	@verification/verus/setup_verus.sh
+
 # =============================================================================
 # Test
 # =============================================================================
@@ -456,6 +467,29 @@ test-resilience:
 .PHONY: test-security
 test-security:
 	@$(CARGO) test --features experimental-ratelimit -p praxis-policy-tests-security
+
+# See verification/README.md. The dispatch checker has a workspace of its own, because it needs
+# the Verus library, which the workspace does not.
+.PHONY: test-verification
+test-verification:
+	@python3 -m unittest discover verification/verus
+	@$(CARGO) test --locked --manifest-path verification/dispatch-checker/Cargo.toml \
+		--target-dir target/dispatch-checker
+
+# Check what the proofs trust, then prove the contracts. Not part of `make ci`: Verus reads
+# only part of Rust, so a correct change can stop it.
+.PHONY: prove
+prove:
+	@python3 verification/verus/prove.py
+
+# BROKEN names folders or patches under verification/broken/, for example BROKEN=labels.
+.PHONY: prove-broken
+prove-broken:
+	@python3 verification/broken/check.py $(BROKEN)
+
+.PHONY: check-session-model
+check-session-model:
+	@python3 verification/models/session/check.py
 
 # ThreadSanitizer on the engine concurrency stress test. Needs nightly, a
 # Linux target, and an instrumented libstd (`-Zbuild-std`). The sanitizer
@@ -612,7 +646,7 @@ doc:
 .PHONY: docs-links
 docs-links:
 	@command -v lychee >/dev/null 2>&1 || $(CARGO) install lychee --locked
-	@lychee --config lychee.toml docs/ ./*.md
+	@lychee --config lychee.toml docs/ verification/ ./*.md
 	@echo "docs-links passed"
 
 # markdownlint is a Node tool and this is a Rust workspace, so it is used
@@ -624,7 +658,7 @@ docs-links:
 .PHONY: docs-lint
 docs-lint:
 	@if command -v npx >/dev/null 2>&1; then \
-		npx --yes markdownlint-cli2 "docs/**/*.md" "*.md" \
+		npx --yes markdownlint-cli2 "docs/**/*.md" "verification/**/*.md" "*.md" \
 			"!docs/plans/**" "!docs/brainstorms/**" "!docs/proposals/**"; \
 		echo "docs-lint passed"; \
 	else \

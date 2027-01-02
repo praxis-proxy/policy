@@ -1,0 +1,13 @@
+Breaks: adds_up(result, fit)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -59,7 +59,7 @@
+ /// method bonus, so a scoped broad route wins its own scope against a
+ /// method-narrowed global one on the same path.
+ #[cfg_attr(verus, verus_verify)]
+-pub(super) const SPECIFICITY_SCOPE_MATCH: usize = 100;
++pub(super) const SPECIFICITY_SCOPE_MATCH: usize = 5000;
+ 
+ /// How a route's selector matches the request's name or path.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]

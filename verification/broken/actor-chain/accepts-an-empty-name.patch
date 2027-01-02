@@ -1,0 +1,12 @@
+Breaks: a_malformed_act_is_refused_at_any_level
+
+--- a/crates/builtins/src/actor_chain/plumbing.rs
++++ b/crates/builtins/src/actor_chain/plumbing.rs
+@@ -40,7 +40,6 @@
+ pub(super) fn subject(act: &Value) -> Option<&str> {
+     act.get("sub")
+         .and_then(Value::as_str)
+-        .filter(|sub| !sub.is_empty())
+ }
+ 
+ /// Why an `act` names no actor.

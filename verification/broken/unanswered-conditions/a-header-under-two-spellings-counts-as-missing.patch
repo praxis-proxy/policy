@@ -1,0 +1,13 @@
+Breaks: an_ambiguous_attribute_has_no_answer
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -376,7 +376,7 @@
+             why: NOT_A_SEGMENT,
+         })?;
+     match key {
+-        Some(key) if bag.is_ambiguous(&key) => Err(Unorderable {
++        Some(key) if key.is_empty() && bag.is_ambiguous(&key) => Err(Unorderable {
+             key: key.into_owned(),
+             why: AMBIGUOUS,
+         }),

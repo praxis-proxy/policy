@@ -1,0 +1,13 @@
+Breaks: config_selects_session_store_via_factory
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -392,7 +392,7 @@
+             .state
+             .read()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        let session_store = state.session_store.as_ref().unwrap_or(&self.session_store);
++        let session_store = &self.session_store;
+         (
+             Arc::new(state.plugin_registry.clone()),
+             pdp_router_arc,

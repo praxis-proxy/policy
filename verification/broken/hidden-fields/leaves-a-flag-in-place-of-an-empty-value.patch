@@ -1,0 +1,13 @@
+Breaks: what_a_plugin_writes_over_an_omitted_empty_value_is_hidden
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -117,7 +117,7 @@
+         Value::Array(items) => {
+             omitted.extend((0..items.len()).map(|item| vec![item.to_string()]));
+         },
+-        Value::Null => {},
++        Value::Null | Value::Bool(_) => {},
+         Value::String(text) if text.is_empty() => {},
+         _ => return hide(whole.clone(), &[Stage::Redact { condition: None }]),
+     }

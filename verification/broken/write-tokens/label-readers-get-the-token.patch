@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1201,7 +1201,7 @@
+             if capabilities.contains("write_headers") {
+                 filtered.http_write_token = Some(WriteToken::new());
+             }
+-            if capabilities.contains("append_labels") {
++            if capabilities.contains("read_labels") {
+                 filtered.labels_write_token = Some(WriteToken::new());
+             }
+             if capabilities.contains("append_delegation") {

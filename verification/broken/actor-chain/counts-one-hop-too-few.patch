@@ -1,0 +1,13 @@
+Breaks: final(self).depth == if
+
+--- a/crates/ppe-core/src/extensions/delegation.rs
++++ b/crates/ppe-core/src/extensions/delegation.rs
+@@ -139,7 +139,7 @@
+         // Saturating rather than wrapping: overflowing a u32 here would need a
+         // chain far past what allocation allows, but a wrapped depth reads as
+         // shallow and depth is what a `delegation.depth > N` rule tests.
+-        self.depth = u32::try_from(self.chain.len()).unwrap_or(u32::MAX);
++        self.depth = u32::try_from(self.chain.len() - 1).unwrap_or(u32::MAX);
+         self.delegated = true;
+     }
+ }

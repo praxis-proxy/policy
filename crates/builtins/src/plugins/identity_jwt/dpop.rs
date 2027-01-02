@@ -37,7 +37,7 @@
 //! [RFC 7638]: https://datatracker.ietf.org/doc/html/rfc7638
 //! [RFC 8705]: https://datatracker.ietf.org/doc/html/rfc8705
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -47,9 +47,12 @@ use praxis_policy_core::context::PluginContext;
 use praxis_policy_core::crypto::sha256;
 use praxis_policy_core::extensions::KeyBinding;
 use praxis_policy_core::{CRYPTO_FAILED_CODE, CryptoError};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::fresh_proof::{
+    MAX_JTI_LEN, Misfit, ProofRecord, Statement, Use, UsedProofs, Wanted, misfit, remember_until,
+};
 use crate::plugins::identity_jwt::alarm::{Op, crypto_failure};
 use crate::plugins::identity_jwt::config::DpopConfig;
 
@@ -161,34 +164,6 @@ pub const DEFAULT_REPLAY_CAPACITY: usize = 100_000;
 /// from filling the store and denying `DPoP` to every other caller.
 pub const DEFAULT_REPLAY_CAPACITY_PER_KEY: usize = 10_000;
 
-#[derive(Debug, Default)]
-struct ReplayState {
-    /// `(scope, id)` to expiry.
-    seen: HashMap<(String, String), i64>,
-    /// The same entries ordered by expiry, so pruning reads only what expired.
-    by_expiry: BTreeSet<(i64, String, String)>,
-    /// Live entries per scope.
-    per_scope: HashMap<String, usize>,
-}
-
-impl ReplayState {
-    fn prune(&mut self, now: i64) {
-        // Oldest first, stopping at the first entry still live, so a call reads
-        // only what has expired. Removing in place avoids building a new tree.
-        while self.by_expiry.first().is_some_and(|entry| entry.0 <= now) {
-            if let Some((_, scope, id)) = self.by_expiry.pop_first() {
-                self.seen.remove(&(scope.clone(), id));
-                if let Some(count) = self.per_scope.get_mut(&scope) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.per_scope.remove(&scope);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// A [`ReplayGuard`] in this process's memory.
 ///
 /// Correct for one process, when every resolver in it shares the guard for an
@@ -199,7 +174,7 @@ impl ReplayState {
 /// entry: it reports itself unavailable, so a new proof is denied rather than
 /// accepted unchecked, and a held one is still a replay.
 pub struct InMemoryReplayGuard {
-    state: Mutex<ReplayState>,
+    state: Mutex<UsedProofs>,
     capacity: usize,
     capacity_per_key: usize,
 }
@@ -218,7 +193,7 @@ impl InMemoryReplayGuard {
     /// `capacity_per_key` for any one key.
     pub fn new(capacity: usize, capacity_per_key: usize) -> Self {
         Self {
-            state: Mutex::new(ReplayState::default()),
+            state: Mutex::new(UsedProofs::new()),
             capacity,
             capacity_per_key,
         }
@@ -230,8 +205,8 @@ impl InMemoryReplayGuard {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.prune(now);
-        state.seen.is_empty()
+        state.forget_expired(now);
+        state.is_empty()
     }
 }
 
@@ -254,29 +229,19 @@ impl ReplayGuard for InMemoryReplayGuard {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.prune(now);
-        let key = (scope.to_owned(), id.to_owned());
-        if state.seen.contains_key(&key) {
-            return Ok(false);
-        }
-        if state.per_scope.get(scope).copied().unwrap_or(0) >= self.capacity_per_key {
-            return Err(ReplayUnavailable(format!(
+        let id = (scope.to_owned(), id.to_owned());
+        match state.use_once(id, expires_at, now, self.capacity, self.capacity_per_key) {
+            Use::First => Ok(true),
+            Use::Again => Ok(false),
+            Use::KeyIsFull => Err(ReplayUnavailable(format!(
                 "this key already has {} live proofs in the replay window",
                 self.capacity_per_key
-            )));
-        }
-        if state.seen.len() >= self.capacity {
-            return Err(ReplayUnavailable(format!(
+            ))),
+            Use::StoreIsFull => Err(ReplayUnavailable(format!(
                 "in-memory replay store is full ({} live proofs)",
                 self.capacity
-            )));
+            ))),
         }
-        state
-            .by_expiry
-            .insert((expires_at, scope.to_owned(), id.to_owned()));
-        state.seen.insert(key, expires_at);
-        *state.per_scope.entry(scope.to_owned()).or_default() += 1;
-        Ok(true)
     }
 }
 
@@ -383,10 +348,6 @@ struct ProofClaims {
     ath: Option<String>,
 }
 
-/// Upper bound on a proof's `jti`, so a client cannot make the replay store
-/// hold arbitrarily large keys.
-const MAX_JTI_LEN: usize = 256;
-
 /// How much of a client-supplied value a denial reason repeats.
 const MAX_ECHO_CHARS: usize = 120;
 
@@ -397,6 +358,33 @@ fn clip(value: &str) -> String {
         clipped.push('…');
     }
     clipped
+}
+
+/// The denial reason for a proof that is not for this request.
+///
+/// `said_url` is the proof's `htu` as the client wrote it.
+fn describe(misfit: Misfit, said: Statement<'_>, said_url: &str, wanted: Wanted<'_>) -> String {
+    match misfit {
+        Misfit::Method => format!(
+            "the DPoP proof is for method {}, the request is {}",
+            clip(said.method),
+            wanted.method
+        ),
+        Misfit::Url => format!(
+            "the DPoP proof is for {}, the request is for {}",
+            clip(said_url),
+            wanted.url
+        ),
+        Misfit::Time => format!(
+            "the DPoP proof's iat is {}s from now, outside the {}s window",
+            said.issued_at.abs_diff(wanted.now),
+            wanted.window
+        ),
+        Misfit::Token => {
+            "the DPoP proof's ath does not match the access token presented with it".to_owned()
+        },
+        Misfit::Id => format!("the DPoP proof's jti must be 1 to {MAX_JTI_LEN} characters"),
+    }
 }
 
 /// What [`DpopVerifier::check`] established about a proof.
@@ -411,27 +399,6 @@ struct Checked {
     ath: String,
 }
 
-/// A proof this request already accepted, kept in the context table's
-/// `global_state` so a later resolution in the same request can reuse it.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProofRecord {
-    issuer: String,
-    thumbprint: String,
-    jti: String,
-    htm: String,
-    htu: String,
-    ath: String,
-    /// The address of the replay guard that consumed the proof. Base and
-    /// override instances of one resolver share a guard, and with it its
-    /// record, when both got the same guard for the issuer: from the default
-    /// factory, or injected by the host.
-    replay_guard: usize,
-    /// When the guard forgets the proof, Unix seconds.
-    expires_at: i64,
-    binding: KeyBinding,
-}
-
 impl ProofRecord {
     /// The `global_state` key: one entry per guard, key and proof id.
     fn key(&self) -> String {
@@ -439,32 +406,6 @@ impl ProofRecord {
             "{RECORD_KEY_PREFIX}{}\u{1f}{}\u{1f}{}\u{1f}{}",
             self.replay_guard, self.issuer, self.thumbprint, self.jti
         )
-    }
-
-    /// Whether `stored` records this same proof, request and guard, and the
-    /// guard still remembers it at `now`.
-    fn reusable(&self, stored: &Self, now: i64) -> bool {
-        let Self {
-            ath,
-            binding,
-            expires_at,
-            htm,
-            htu,
-            issuer,
-            jti,
-            replay_guard,
-            thumbprint,
-        } = stored;
-
-        now < *expires_at
-            && *ath == self.ath
-            && *binding == self.binding
-            && *htm == self.htm
-            && *htu == self.htu
-            && *issuer == self.issuer
-            && *jti == self.jti
-            && *replay_guard == self.replay_guard
-            && *thumbprint == self.thumbprint
     }
 }
 
@@ -579,46 +520,32 @@ impl<'a> DpopVerifier<'a> {
             })?
             .claims;
 
-        if claims.htm != request.method {
-            return Err(invalid(format!(
-                "the DPoP proof is for method {}, the request is {}",
-                clip(&claims.htm),
-                request.method
-            )));
-        }
-        let expected = normalize_htu(request.url)
+        let url = normalize_htu(request.url)
             .ok_or_else(|| invalid(format!("the request URL '{}' is not usable", request.url)))?;
-        if normalize_htu(&claims.htu).as_deref() != Some(expected.as_str()) {
-            return Err(invalid(format!(
-                "the DPoP proof is for {}, the request is for {expected}",
-                clip(&claims.htu)
-            )));
-        }
-        // `abs_diff` cannot overflow, unlike `(iat - now).abs()`, which wraps for
-        // an `iat` near `i64::MIN` in a release build and would pass the check.
-        let skew = claims.iat.abs_diff(request.now);
-        if claims.iat <= 0 || skew > self.config.iat_window_seconds {
-            return Err(invalid(format!(
-                "the DPoP proof's iat is {skew}s from now, outside the {}s window",
-                self.config.iat_window_seconds
-            )));
-        }
         let ath = access_token_hash(request.access_token)
             .map_err(|error| crypto_denial(Op::DpopAth, &error))?;
-        if claims.ath.as_deref() != Some(ath.as_str()) {
-            return Err(invalid(
-                "the DPoP proof's ath does not match the access token presented with it".into(),
-            ));
-        }
-        if claims.jti.is_empty() || claims.jti.len() > MAX_JTI_LEN {
-            return Err(invalid(format!(
-                "the DPoP proof's jti must be 1 to {MAX_JTI_LEN} characters"
-            )));
+        let said_url = normalize_htu(&claims.htu);
+        let said = Statement {
+            method: &claims.htm,
+            url: said_url.as_deref(),
+            issued_at: claims.iat,
+            token_hash: claims.ath.as_deref(),
+            id: &claims.jti,
+        };
+        let wanted = Wanted {
+            method: request.method,
+            url: &url,
+            token_hash: &ath,
+            now: request.now,
+            window: self.config.iat_window_seconds,
+        };
+        if let Some(misfit) = misfit(said, wanted) {
+            return Err(invalid(describe(misfit, said, &claims.htu, wanted)));
         }
         Ok(Checked {
             thumbprint,
             jti: claims.jti,
-            htu: expected,
+            htu: url,
             ath,
         })
     }
@@ -691,11 +618,7 @@ impl<'a> DpopVerifier<'a> {
 
     /// When the replay guard may forget a proof first used at `now`.
     fn retained_until(&self, now: i64) -> i64 {
-        let window = i64::try_from(self.config.iat_window_seconds).unwrap_or(i64::MAX);
-        // A second gateway's clock may be behind this one's. Retain the id for
-        // the full span in which any one clock can accept this proof, even if
-        // this gateway first saw it at the end of its own window.
-        now.saturating_add(window.saturating_mul(2).saturating_add(1))
+        remember_until(now, self.config.iat_window_seconds)
     }
 
     /// Record the proof's `jti` in the replay guard, denying a second use.

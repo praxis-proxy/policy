@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -1219,7 +1219,7 @@
+                             *slot = value;
+                         }
+                     } else {
+-                        items.remove(index);
++                        items.swap_remove(index);
+                     }
+                     true
+                 } else {

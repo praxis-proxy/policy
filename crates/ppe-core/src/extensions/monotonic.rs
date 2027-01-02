@@ -13,6 +13,8 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus)]
+use vstd::prelude::*;
 
 /// A set that only allows additions. No `remove()` in the public API.
 ///
@@ -24,9 +26,29 @@ use serde::{Deserialize, Serialize};
 /// tries to call `.remove()` gets a compile error.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
+#[cfg_attr(verus, verus_verify(external_derive))]
 pub struct MonotonicSet<T: Eq + Hash> {
     inner: HashSet<T>,
 }
+
+#[cfg(verus)]
+verus! {
+
+broadcast use {
+    vstd::std_specs::hash::group_hash_axioms,
+    super::update::proofs::a_set_holds_a_value_once,
+};
+
+impl<T: Eq + Hash> View for MonotonicSet<T> {
+    type V = Set<T>;
+
+    /// The values in the set.
+    closed spec fn view(&self) -> Set<T> {
+        self.inner@
+    }
+}
+
+} // verus!
 
 impl<T: Eq + Hash> MonotonicSet<T> {
     /// Create an empty monotonic set.
@@ -42,11 +64,19 @@ impl<T: Eq + Hash> MonotonicSet<T> {
     }
 
     /// Add a value. Returns true if the value was newly inserted.
+    #[cfg_attr(verus, verus_spec(
+        ensures
+            super::update::proofs::is_lawful_key::<T>() ==> final(self)@ == old(self)@.insert(value),
+    ))]
     pub fn insert(&mut self, value: T) -> bool {
         self.inner.insert(value)
     }
 
     /// Check if the set contains a value.
+    #[cfg_attr(verus, verus_spec(out =>
+        ensures
+            super::update::proofs::is_lawful_key::<T>() ==> out == self@.contains(*value),
+    ))]
     pub fn contains(&self, value: &T) -> bool {
         self.inner.contains(value)
     }
@@ -62,6 +92,10 @@ impl<T: Eq + Hash> MonotonicSet<T> {
     }
 
     /// Whether the set is empty.
+    #[cfg_attr(verus, verus_spec(out =>
+        ensures
+            super::update::proofs::is_lawful_key::<T>() ==> out == self@.is_empty(),
+    ))]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
@@ -72,6 +106,10 @@ impl<T: Eq + Hash> MonotonicSet<T> {
     }
 
     /// Get a reference to the inner `HashSet` (read-only).
+    #[cfg_attr(verus, verus_spec(out =>
+        ensures
+            out@ == self@,
+    ))]
     pub fn as_set(&self) -> &HashSet<T> {
         &self.inner
     }

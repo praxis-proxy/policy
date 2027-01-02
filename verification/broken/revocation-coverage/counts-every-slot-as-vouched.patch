@@ -1,0 +1,13 @@
+Breaks: a_slot_no_checker_vouched_for_denies_as_unavailable
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -106,7 +106,7 @@
+     let denied = result.is_denied() || result.violation.is_some();
+     let nothing_vouched = BTreeSet::new();
+     let vouched = RevocationCheck::from_pipeline_result(&result)
+-        .map_or(&nothing_vouched, RevocationCheck::vouched);
++        .map_or(&nothing_vouched, RevocationCheck::slots);
+ 
+     match rule(asked.slots(), vouched, checker_ran, denied) {
+         Ruling::Pass => None,

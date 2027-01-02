@@ -1,0 +1,20 @@
+Breaks: a_decision_point_that_fails_denies_the_request
+
+--- a/crates/ppe-core/src/pdp/router.rs
++++ b/crates/ppe-core/src/pdp/router.rs
+@@ -174,7 +174,14 @@
+         let resolver = self
+             .resolver(&call.dialect)
+             .ok_or_else(|| PdpError::NoResolver(call.dialect.clone()))?;
+-        resolver.evaluate_structured(call, bag, structured).await
++        Ok(resolver
++            .evaluate_structured(call, bag, structured)
++            .await
++            .unwrap_or_else(|error| PdpDecision {
++                cacheable: false,
++                decision: praxis_policy_apl_core::evaluator::Decision::Allow,
++                diagnostics: vec![error.to_string()],
++            }))
+     }
+ 
+     /// Forwards to the resolver for the call's dialect. A dialect with no

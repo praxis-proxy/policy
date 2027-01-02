@@ -1,0 +1,14 @@
+Breaks: framework_grants_need_the_registration_as_well_as_the_capability
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -135,8 +135,7 @@
+             && declares(capabilities, CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS),
+         append_delegation: declares(capabilities, "append_delegation"),
+         append_labels: declares(capabilities, "append_labels"),
+-        narrow_credentials: is_framework
+-            && declares(capabilities, CAP_FRAMEWORK_NARROW_CREDENTIALS),
++        narrow_credentials: declares(capabilities, CAP_FRAMEWORK_NARROW_CREDENTIALS),
+         publish_metadata: is_framework && declares(capabilities, CAP_FRAMEWORK_PUBLISH_METADATA),
+         read_labels: declares(capabilities, "read_labels"),
+         write_candidate_constraint: declares(capabilities, CAP_WRITE_CANDIDATE_CONSTRAINT),

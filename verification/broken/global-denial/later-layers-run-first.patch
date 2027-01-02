@@ -1,0 +1,13 @@
+Breaks: no_route_lifts_a_denial_of_the_global_policy
+
+--- a/crates/ppe-apl-core/src/rules/layering.rs
++++ b/crates/ppe-apl-core/src/rules/layering.rs
+@@ -60,7 +60,7 @@
+         let mut newer = more_specific;
+         // pre/post-invocation: the newer steps append AFTER self.
+         // Order of accumulated calls = order of evaluation.
+-        self.pre_invocation.append(&mut newer.pre_invocation);
++        self.pre_invocation.splice(0..0, newer.pre_invocation.drain(..));
+         self.post_invocation.append(&mut newer.post_invocation);
+ 
+         // args and result: the newer layer wins on field collision, so drop

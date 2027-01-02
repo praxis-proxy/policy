@@ -1,0 +1,13 @@
+Breaks: a_configured_plugin_never_counts_as_a_framework_handler
+
+--- a/crates/ppe-core/src/registry.rs
++++ b/crates/ppe-core/src/registry.rs
+@@ -411,7 +411,7 @@
+             check_handler_family(&name, hook_name, handler.as_ref())?;
+         }
+ 
+-        let plugin_ref = Arc::new(PluginRef::new(plugin, config));
++        let plugin_ref = Arc::new(PluginRef::new_framework(plugin, config));
+ 
+         for (hook_name, handler) in &handlers {
+             let hook_type = HookType::new(*hook_name);

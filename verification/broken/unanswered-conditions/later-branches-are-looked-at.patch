@@ -1,0 +1,13 @@
+Breaks: the_first_branch_that_holds_is_chosen_and_later_ones_are_not_evaluated
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -702,7 +702,7 @@
+                     }
+                     let mut answers = Vec::with_capacity(branches.len());
+                     for (position, branch) in branches.iter().enumerate() {
+-                        if choice::settled(*exclusive, &answers) {
++                        if *exclusive && choice::settled(*exclusive, &answers) {
+                             break;
+                         }
+                         let answer = match &branch.condition {

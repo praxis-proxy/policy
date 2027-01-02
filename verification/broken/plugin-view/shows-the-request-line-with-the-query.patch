@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -419,6 +419,8 @@
+         } else if read_query {
+             filtered.http = Some(Arc::new(HttpExtension {
+                 query: http.query.clone(),
++                method: http.method.clone(),
++                path: http.path.clone(),
+                 ..Default::default()
+             }));
+         }

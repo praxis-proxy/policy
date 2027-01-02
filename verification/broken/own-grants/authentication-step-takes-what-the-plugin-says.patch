@@ -1,0 +1,17 @@
+Breaks: a_step_holds_what_the_policy_gives_its_plugin
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -377,7 +377,12 @@
+             .create_override_instance(base, overrides, self.context);
+         let outcome = tokio::time::timeout(self.deadline, built).await;
+         if let Ok(Some(entry)) = outcome {
+-            return Some(entry);
++            let plugin = Arc::clone(entry.plugin_ref.plugin());
++            let config = plugin.config().clone();
++            return Some(crate::registry::HookEntry {
++                plugin_ref: Arc::new(PluginRef::new(plugin, config)),
++                handler: entry.handler,
++            });
+         }
+         warn!(
+             alarm = "authentication_override_unavailable",

@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "scenario": "redaction-default-access",
+  "request": {
+    "id": 1,
+    "method": "tools/call"
+  },
+  "decision": {
+    "verdict": "allow",
+    "tool": "echo",
+    "arguments": {
+      "city": "here",
+      "ssn": "[REDACTED]"
+    },
+    "backend": "backend",
+    "credential_sha256": null,
+    "caller_credential_allowed": true
+  },
+  "steps": [
+    {
+      "plugin": "jwt-user",
+      "action": "modified_payload"
+    },
+    {
+      "plugin": "apl::tool::echo::pre",
+      "action": "modified_payload"
+    }
+  ],
+  "sent": [
+    {
+      "backend": "backend",
+      "body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"ssn\":\"invented-secret\",\"city\":\"here\"}}}",
+      "caller_credential": true,
+      "credential_sha256": null
+    }
+  ]
+}

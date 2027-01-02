@@ -1,0 +1,13 @@
+Breaks: result is Some <==> self.entries@.contains_key(*key) && is_live(self.entries@[*key], now)
+
+--- a/crates/builtins/src/shelf.rs
++++ b/crates/builtins/src/shelf.rs
+@@ -81,7 +81,7 @@
+         #[cfg(verus)]
+         proof! { trusted::a_digest_is_a_lawful_key(); }
+         match self.entries.get(key) {
+-            Some(entry) if entry.expires_at_ms > now => Some(&entry.answer),
++            Some(entry) if entry.expires_at_ms > 0 => Some(&entry.answer),
+             _ => None,
+         }
+     }

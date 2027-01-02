@@ -1,0 +1,16 @@
+Breaks: after is Next ==> leaves(*stage, *bag, old(self).value, final(self).value)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -103,10 +103,7 @@
+                 },
+                 None => return After::Deny(not_text(&self.value)),
+             },
+-            Stage::Redact { condition: None }
+-            | Stage::Scan {
+-                kind: ScanKind::PiiRedact,
+-            } => self.replace(redacted()),
++            Stage::Redact { condition: None } => self.replace(redacted()),
+             Stage::Redact {
+                 condition: Some(condition),
+             } => match holds(condition, bag) {

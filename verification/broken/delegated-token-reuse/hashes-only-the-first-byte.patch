@@ -1,0 +1,13 @@
+Breaks: a_key_is_the_tag_of_the_bytes
+
+--- a/crates/builtins/src/delegation_key/plumbing.rs
++++ b/crates/builtins/src/delegation_key/plumbing.rs
+@@ -27,7 +27,7 @@
+             fed(*final(self)) == fed(*old(self)) + bytes@,
+     ))]
+     pub(super) fn absorb(&mut self, bytes: &[u8]) {
+-        self.0.update(bytes);
++        self.0.update(bytes.get(..1).unwrap_or_default());
+     }
+ 
+     #[cfg_attr(verus, verus_verify(external_body))]

@@ -1,0 +1,13 @@
+Breaks: rate_limits_stack_global_then_default_then_group_then_route
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -4573,7 +4573,7 @@
+ ) -> Vec<StepRef<'a>> {
+     let mut steps = Vec::new();
+     let layers = step_list_layers(config, block, route, request_entity_type);
+-    for layer in layers::in_force(layers, |layer| layer.config.replace_inherited) {
++    for layer in layers::in_force(layers, |_| false) {
+         steps.extend(
+             layer
+                 .config

@@ -1,0 +1,12 @@
+Breaks: final(self).post_invocation@ == old(self).post_invocation@ + more_specific.post_invocation@
+
+--- a/crates/ppe-apl-core/src/rules/layering.rs
++++ b/crates/ppe-apl-core/src/rules/layering.rs
+@@ -61,7 +61,6 @@
+         // pre/post-invocation: the newer steps append AFTER self.
+         // Order of accumulated calls = order of evaluation.
+         self.pre_invocation.append(&mut newer.pre_invocation);
+-        self.post_invocation.append(&mut newer.post_invocation);
+ 
+         // args and result: the newer layer wins on field collision, so drop
+         // the rules it redefines, then push its own.

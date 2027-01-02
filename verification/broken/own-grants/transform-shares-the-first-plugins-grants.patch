@@ -1,0 +1,23 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1328,8 +1328,16 @@
+                                 extensions: erased.modified_extensions.take(),
+                                 session: erased.published_session.take(),
+                             };
+-                            let settled =
+-                                update::settle(extensions, returned, &entry.plugin_ref, can_modify);
++                            let settled = update::settle(
++                                extensions,
++                                returned,
++                                if can_block {
++                                    &entry.plugin_ref
++                                } else {
++                                    &entries[0].plugin_ref
++                                },
++                                can_modify,
++                            );
+ 
+                             let denies = !erased.continue_processing;
+                             if denies && rule(Ending::Denied, on_error, can_block) == Ruling::Halt {

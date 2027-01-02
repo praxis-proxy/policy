@@ -1,0 +1,14 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1481,7 +1481,9 @@
+ 
+             // Audit cannot block, so this never halts, but `on_error: disable`
+             // must still take a repeatedly-failing plugin out of rotation.
++            let reported = errors.len();
+             let halted = settle_failure(entry, &failure, false, phase_label, errors);
++            errors.truncate(reported);
+             debug_assert!(halted.is_none(), "an audit plugin cannot halt");
+         }
+     }

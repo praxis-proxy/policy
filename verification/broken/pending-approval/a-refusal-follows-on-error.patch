@@ -1,0 +1,16 @@
+Breaks: elicit_denied_halts_regardless_of_on_error
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1480,10 +1480,7 @@
+             bag.set(bk::OUTCOME, "denied".to_owned());
+             // A genuine "no" halts unconditionally — not subject to
+             // `on_error`.
+-            EffectOutcome::Halt(Decision::Deny {
+-                reason: Some("elicitation denied by approver".to_owned()),
+-                rule_source: step.source.clone(),
+-            })
++            fail_with_code("elicitation denied by approver".to_owned(), None)
+         },
+         ElicitationStatus::Resolved {
+             outcome: ElicitationOutcome::Approved,

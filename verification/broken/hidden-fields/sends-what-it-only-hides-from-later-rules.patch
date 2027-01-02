@@ -1,0 +1,13 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -294,7 +294,7 @@
+         let edits = self
+             .hide_again(&mut fields, &[], true)
+             .map_err(|refusal| refusal.deny(source))?;
+-        for edit in &edits {
++        for edit in edits.iter().take(0) {
+             plugins
+                 .record_field_write(&edit.path, phase, edit.value.as_ref(), &edit.parents)
+                 .await;

@@ -1,0 +1,13 @@
+Breaks: a_registered_handler_denies_the_request
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1884,7 +1884,7 @@
+     result: crate::hooks::PluginResult<P>,
+ ) -> Box<dyn Any + Send + Sync> {
+     Box::new(ErasedResultFields {
+-        continue_processing: result.continue_processing,
++        continue_processing: result.continue_processing || result.violation.is_none(),
+         modified_payload: result
+             .modified_payload
+             .map(|p| -> Box<dyn PluginPayload> { Box::new(p) }),

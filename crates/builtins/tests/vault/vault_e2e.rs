@@ -741,6 +741,74 @@ async fn cache_rejects_different_jwt_for_same_identity() {
     );
 }
 
+// One JWT for every read: only what the handler passes on tells them apart.
+#[tokio::test]
+async fn cache_isolates_identities_audiences_and_subject_modes() {
+    let http = Arc::new(
+        FakeTransport::new()
+            .json(AUTH_JWT_PATH, 200, &vault_login_response())
+            .json(KV_PATH_USER123, 200, &kv_response("token", "of-user-123"))
+            .json(KV_PATH_MYAPP, 200, &kv_response("token", "of-my-app"))
+            .json(REVOKE_SELF_PATH, 204, ""),
+    );
+    let mut cfg = plugin_config_for(all_auth());
+    cfg.config.as_mut().unwrap()["cache"] = json!({
+        "enabled": true,
+        "ttl_seconds": 60,
+        "max_entries": 100,
+    });
+    let mgr = build_manager(cfg, &http).await;
+    let github = "https://api.github.com";
+    let reads = || {
+        [
+            (
+                DelegationSubject::User,
+                ext_with_user_sub("user-123"),
+                github,
+                "of-user-123",
+            ),
+            (
+                DelegationSubject::User,
+                ext_with_user_sub("my-app"),
+                github,
+                "of-my-app",
+            ),
+            (
+                DelegationSubject::Client,
+                ext_with_client("my-app"),
+                github,
+                "of-my-app",
+            ),
+            (
+                DelegationSubject::User,
+                ext_with_user_sub("user-123"),
+                "https://api.gitlab.com",
+                "of-user-123",
+            ),
+        ]
+    };
+
+    for expected in ["mint", "cache"] {
+        for (subject, ext, audience, secret) in reads() {
+            let payload = DelegationPayload::new("one-jwt", "github-api")
+                .with_subject(subject)
+                .with_target_audience(audience);
+            let before = chrono::Utc::now();
+            let result = invoke(&mgr, payload, ext).await;
+            assert!(result.continue_processing, "{:?}", result.violation);
+            let served = DelegationPayload::from_pipeline_result(&result).unwrap();
+            assert_eq!(&served.metadata["delegated_token_source"], expected);
+            let token = served.delegated_token.as_ref().unwrap();
+            assert_eq!(&*token.token, secret);
+            assert!(token.expires_at <= chrono::Utc::now() + chrono::Duration::seconds(60));
+            if expected == "mint" {
+                assert!(token.expires_at >= before + chrono::Duration::seconds(60));
+            }
+        }
+    }
+    assert_eq!(http.call_count_for(AUTH_JWT_PATH), 4);
+}
+
 // Metadata includes secret_source and vault_secret_version.
 #[tokio::test]
 async fn metadata_populated() {

@@ -1,0 +1,24 @@
+Breaks: a_branch_resolver_registered_in_audit_mode_is_unavailable
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6516,7 +6516,7 @@
+         let invalid = run.iter().find_map(|step| {
+             let (PlanStep::Ready(entry) | PlanStep::Override { base: entry, .. }) = step;
+             let mode = entry.plugin_ref.mode();
+-            (!matches!(mode, PluginMode::Sequential | PluginMode::Disabled))
++            (!matches!(mode, PluginMode::Sequential | PluginMode::Disabled | PluginMode::Audit))
+                 .then(|| (entry.plugin_ref.name().to_owned(), mode))
+         });
+         match invalid {
+@@ -6551,7 +6551,9 @@
+                     .ok_or_else(|| {
+                         format!("resolver `{}` has no `identity.resolve` handler", step.name)
+                     })?;
+-                if let Some(how) = weakened(policy_config, entry) {
++                if let Some(how) = weakened(policy_config, entry)
++                    .filter(|_| entry.plugin_ref.mode() != crate::plugin::PluginMode::Audit)
++                {
+                     return Err(format!("resolver `{}` {how}", step.name));
+                 }
+                 let resolved = config::resolved_step(&step.name, step.config_override.as_ref());

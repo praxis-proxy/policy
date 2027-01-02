@@ -1,0 +1,13 @@
+Breaks: a_session_is_published_to_a_request_that_has_no_security_slot
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -463,7 +463,7 @@
+     canonical: Option<Arc<SecurityExtension>>,
+     session: Option<ResolvedSession>,
+ ) -> Option<Arc<SecurityExtension>> {
+-    if session.is_none() {
++    if session.is_none() || canonical.is_none() {
+         return canonical;
+     }
+     let mut published = copy_or_default(canonical);

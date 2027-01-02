@@ -1,0 +1,17 @@
+Breaks: listing: is made by copying
+
+--- a/crates/ppe-core/src/extensions/guarded.rs
++++ b/crates/ppe-core/src/extensions/guarded.rs
+@@ -94,6 +94,12 @@
+     assert_send_sync::<WriteToken>();
+ };
+ 
++impl Clone for WriteToken {
++    fn clone(&self) -> Self {
++        Self { ..*self }
++    }
++}
++
+ impl std::fmt::Debug for WriteToken {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.write_str("WriteToken")

@@ -13,10 +13,14 @@ use praxis_policy_apl_core::attributes::{AttributeBag, AttributeValue};
 use praxis_policy_apl_core::route::StructuredInput;
 use praxis_policy_apl_core::step::{PdpCall, PdpDialect};
 
+#[cfg(verus)]
+use vstd::prelude::*;
+
 use crate::crypto::{CryptoError, Sha256};
 
 /// 32-byte digest used as the map key. Copyable, comparable, and opaque.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(verus, verus_verify(external_derive))]
 pub(crate) struct CacheKey(pub(crate) [u8; 32]);
 
 impl CacheKey {
@@ -46,12 +50,23 @@ impl CacheKey {
         structured: &StructuredInput,
     ) -> Result<Self, CryptoError> {
         let mut hasher = Sha256::new()?;
-        hash_dialect(&mut hasher, &call.dialect)?;
-        hash_yaml(&mut hasher, &call.args)?;
-        hash_bag(&mut hasher, bag)?;
-        hash_structured(&mut hasher, structured)?;
+        hash_question(&mut hasher, call, bag, structured)?;
         Ok(Self(hasher.finalize()?))
     }
+}
+
+/// Every part of the question. Two different questions absorb different bytes:
+/// each part starts with its type or its length.
+fn hash_question(
+    hasher: &mut impl HashSink,
+    call: &PdpCall,
+    bag: &AttributeBag,
+    structured: &StructuredInput,
+) -> Result<(), CryptoError> {
+    hash_dialect(hasher, &call.dialect)?;
+    hash_yaml(hasher, &call.args)?;
+    hash_bag(hasher, bag)?;
+    hash_structured(hasher, structured)
 }
 
 trait HashSink {
@@ -304,7 +319,7 @@ fn hash_len(hasher: &mut impl HashSink, len: usize) -> Result<(), CryptoError> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::sync::Arc;
 
     use super::*;
@@ -461,16 +476,16 @@ mod tests {
     fn tagged_yaml_is_part_of_the_digest() {
         let bag = AttributeBag::new();
         let tagged: serde_yaml::Value = serde_yaml::from_str("!note alice\n").unwrap();
+        let other_tag: serde_yaml::Value = serde_yaml::from_str("!warn alice\n").unwrap();
         let plain: serde_yaml::Value = serde_yaml::from_str("alice\n").unwrap();
-        let a = PdpCall {
-            dialect: PdpDialect::Cel,
-            args: tagged,
-        };
-        let b = PdpCall {
-            dialect: PdpDialect::Cel,
-            args: plain,
-        };
-        assert_ne!(CacheKey::for_call(&a, &bag), CacheKey::for_call(&b, &bag));
+        let keys = [tagged, other_tag, plain].map(|args| {
+            let call = PdpCall {
+                dialect: PdpDialect::Cel,
+                args,
+            };
+            CacheKey::for_call(&call, &bag)
+        });
+        assert_distinct(&keys);
     }
 
     #[test]
@@ -749,5 +764,220 @@ mod tests {
             },
             &AttributeBag::new(),
         )
+    }
+
+    /// One question, with its sets in one order.
+    #[derive(Clone, Debug)]
+    struct Question {
+        dialect: PdpDialect,
+        args: serde_json::Value,
+        attributes: BTreeMap<&'static str, Attribute>,
+        llm_request: Option<serde_json::Value>,
+        request_args: Option<serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug)]
+    enum Attribute {
+        One(AttributeValue),
+        Set(BTreeSet<&'static str>),
+    }
+
+    impl Question {
+        fn bytes(&self) -> Vec<u8> {
+            let call = PdpCall {
+                dialect: self.dialect.clone(),
+                args: serde_yaml::to_value(&self.args).unwrap(),
+            };
+            let mut bag = AttributeBag::new();
+            for (key, value) in &self.attributes {
+                let value = match value {
+                    Attribute::One(value) => value.clone(),
+                    Attribute::Set(set) => {
+                        AttributeValue::StringSet(set.iter().map(|&it| it.to_owned()).collect())
+                    },
+                };
+                bag.set(*key, value);
+            }
+            let structured = StructuredInput::new(
+                self.llm_request.clone().map(Arc::new),
+                self.request_args.clone().map(Arc::new),
+            );
+            let mut bytes = Vec::new();
+            hash_question(&mut bytes, &call, &bag, &structured).unwrap();
+            bytes
+        }
+    }
+
+    /// The last two run together if only a zero byte ends a text.
+    const TEXTS: [&str; 5] = ["", "a", "b", "a\0a", "a\0b"];
+
+    /// Some differ only in their higher bytes.
+    const INTEGERS: [i64; 6] = [0, 1, -1, 256, 1 << 40, i64::MIN];
+
+    /// The last two are the same number as an `f32`.
+    const FLOATS: [f64; 4] = [0.0, -0.0, 1.0, 1.0 + f64::EPSILON];
+
+    /// Every pair of different items, each pair once.
+    fn pairs<T: Clone>(items: &[T]) -> Vec<(T, T)> {
+        let mut rest = items;
+        let mut pairs = Vec::new();
+        while let Some((first, others)) = rest.split_first() {
+            pairs.extend(others.iter().map(|it| (first.clone(), it.clone())));
+            rest = others;
+        }
+        pairs
+    }
+
+    fn json_leaves() -> Vec<serde_json::Value> {
+        let mut leaves: Vec<serde_json::Value> = INTEGERS.map(Into::into).into();
+        leaves.push(u64::MAX.into());
+        leaves.extend(FLOATS.map(serde_json::Value::from));
+        leaves.extend([serde_json::Value::Null, true.into(), false.into()]);
+        leaves.extend(TEXTS.map(serde_json::Value::from));
+        leaves
+    }
+
+    fn json_values() -> Vec<serde_json::Value> {
+        let leaves = json_leaves();
+        let mut values = leaves.clone();
+        values.extend([serde_json::json!([]), serde_json::json!({})]);
+        for one in &leaves {
+            values.extend([serde_json::json!([one]), serde_json::json!([[one]])]);
+            values.extend(TEXTS.map(|key| serde_json::json!({ key: one })));
+            for other in &leaves {
+                values.push(serde_json::json!([one, other]));
+                for (left, right) in pairs(&TEXTS) {
+                    values.push(serde_json::json!({ left: one, right: other }));
+                }
+            }
+        }
+        values
+    }
+
+    fn attribute_values() -> Vec<Attribute> {
+        let mut values = vec![
+            AttributeValue::Bool(false),
+            AttributeValue::Bool(true),
+            AttributeValue::NonScalar,
+        ];
+        values.extend(INTEGERS.map(AttributeValue::Int));
+        values.extend(FLOATS.map(AttributeValue::Float));
+        values.extend(TEXTS.map(|it| AttributeValue::String(it.to_owned())));
+        let mut values: Vec<_> = values.into_iter().map(Attribute::One).collect();
+        values.push(Attribute::Set(BTreeSet::new()));
+        values.extend(TEXTS.map(|it| Attribute::Set(BTreeSet::from([it]))));
+        values.extend(
+            pairs(&TEXTS)
+                .into_iter()
+                .map(|(one, other)| Attribute::Set(BTreeSet::from([one, other]))),
+        );
+        values
+    }
+
+    fn attribute_maps() -> Vec<BTreeMap<&'static str, Attribute>> {
+        let values = attribute_values();
+        let mut maps = vec![BTreeMap::new()];
+        for one in &values {
+            maps.extend(TEXTS.map(|key| BTreeMap::from([(key, one.clone())])));
+            for other in &values {
+                maps.extend(
+                    pairs(&TEXTS)
+                        .into_iter()
+                        .map(|(a, b)| BTreeMap::from([(a, one.clone()), (b, other.clone())])),
+                );
+            }
+        }
+        maps
+    }
+
+    /// Every small question that differs from the plainest one in one part, and
+    /// every mix of a few values of each part.
+    fn questions() -> Vec<Question> {
+        let mut dialects = vec![
+            PdpDialect::Cedar,
+            PdpDialect::Opa,
+            PdpDialect::AuthZen,
+            PdpDialect::NeMo,
+            PdpDialect::Cel,
+        ];
+        dialects.extend(TEXTS.map(|it| PdpDialect::Custom(it.to_owned())));
+        let plain = Question {
+            dialect: PdpDialect::Cedar,
+            args: serde_json::Value::Null,
+            attributes: BTreeMap::new(),
+            llm_request: None,
+            request_args: None,
+        };
+
+        let mut questions = Vec::new();
+        for value in json_values() {
+            questions.extend([
+                Question {
+                    args: value.clone(),
+                    ..plain.clone()
+                },
+                Question {
+                    llm_request: Some(value.clone()),
+                    ..plain.clone()
+                },
+                Question {
+                    request_args: Some(value),
+                    ..plain.clone()
+                },
+            ]);
+        }
+        questions.extend(attribute_maps().into_iter().map(|attributes| Question {
+            attributes,
+            ..plain.clone()
+        }));
+
+        let few = [
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(""),
+            serde_json::json!([]),
+            serde_json::json!({ "": null }),
+        ];
+        let mut documents = vec![None];
+        documents.extend(few.iter().cloned().map(Some));
+        let mut maps = vec![BTreeMap::new()];
+        maps.extend(
+            attribute_values()
+                .into_iter()
+                .map(|value| BTreeMap::from([("", value)])),
+        );
+        for dialect in &dialects {
+            for args in &few {
+                for attributes in &maps {
+                    for llm_request in &documents {
+                        for request_args in &documents {
+                            questions.push(Question {
+                                dialect: dialect.clone(),
+                                args: args.clone(),
+                                attributes: attributes.clone(),
+                                llm_request: llm_request.clone(),
+                                request_args: request_args.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        questions
+    }
+
+    #[test]
+    fn only_the_same_question_is_hashed_from_the_same_bytes() {
+        let mut asked = HashMap::new();
+        for question in questions() {
+            // `Debug` tells `0.0` from `-0.0`, and `==` does not.
+            let text = format!("{question:?}");
+            let known = asked
+                .entry(question.bytes())
+                .or_insert_with(|| text.clone());
+            assert_eq!(*known, text);
+        }
+        assert!(asked.len() > 50_000, "{}", asked.len());
     }
 }

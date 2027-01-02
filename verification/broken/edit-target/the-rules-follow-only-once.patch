@@ -1,0 +1,13 @@
+Breaks: a_rule_reads_the_last_of_two_parts_that_plugins_add
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -830,7 +830,7 @@
+                 Some(Ok((part, error))) if added == AddedPart::Read && !edited => {
+                     let fields = read(&part).map_err(denial)?;
+                     let mut slots = self.added(phase).iter();
+-                    let slot = slots.find(|slot| slot.get().is_none());
++                    let slot = slots.next();
+                     if slot.is_none_or(|slot| slot.set(part).is_err()) {
+                         return Err(denial(error));
+                     }

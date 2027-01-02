@@ -1,0 +1,20 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -123,10 +123,12 @@
+ pub(crate) fn rewrite_message_text(msg: &mut Message, new_text: &str) {
+     let mut new_text = Some(new_text.to_owned());
+     msg.content.retain_mut(|part| match part {
+-        ContentPart::Text { text } => new_text.take().is_some_and(|new_text| {
+-            *text = new_text;
++        ContentPart::Text { text } => {
++            if let Some(new_text) = new_text.take() {
++                *text = new_text;
++            }
+             true
+-        }),
++        },
+         _ => true,
+     });
+     if let Some(text) = new_text {

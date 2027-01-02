@@ -1,0 +1,19 @@
+Breaks: a_refused_replay_is_not_recorded_as_accepted
+
+--- a/crates/builtins/src/plugins/identity_jwt/dpop.rs
++++ b/crates/builtins/src/plugins/identity_jwt/dpop.rs
+@@ -589,11 +589,11 @@
+             return Ok(record.binding);
+         }
+ 
++        if let Ok(value) = serde_json::to_value(&record) {
++            ctx.set_global(key, value);
++        }
+         self.consume(request, &record.thumbprint, &record.jti)
+             .await?;
+-        if let Ok(value) = serde_json::to_value(&record) {
+-            ctx.set_global(key, value);
+-        }
+         Ok(record.binding)
+     }
+ 

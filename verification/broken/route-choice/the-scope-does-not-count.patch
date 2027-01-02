@@ -1,0 +1,13 @@
+Breaks: adds_up(result, fit)
+
+--- a/crates/ppe-core/src/config/route_choice.rs
++++ b/crates/ppe-core/src/config/route_choice.rs
+@@ -208,7 +208,7 @@
+ ))]
+ fn specificity(fit: Fit) -> RouteSpecificity {
+     let path = selector_score(fit.selector).saturating_add(method_bonus(fit.methods));
+-    let scope = if fit.scoped {
++    let scope = if false {
+         SPECIFICITY_SCOPE_MATCH
+     } else {
+         0

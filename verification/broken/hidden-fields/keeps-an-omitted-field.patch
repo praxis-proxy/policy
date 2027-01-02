@@ -1,0 +1,13 @@
+Breaks: *stage is Omit <==> after is Omit
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -119,7 +119,7 @@
+                 },
+                 Err(reason) => return After::Deny(reason),
+             },
+-            Stage::Omit => return After::Omit,
++            Stage::Omit => {},
+             Stage::Hash => self.replace(string(digest(&self.value))),
+             Stage::Plugin { name } => return After::Ask(name.as_str()),
+             Stage::Type(_)

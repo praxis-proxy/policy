@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2229,7 +2229,7 @@
+                 }
+             },
+             // Fail-closed: plugin dispatch failure halts the pipeline.
+-            Err(e) => format!("plugin `{name}` error: {e}"),
++            Err(_) => continue,
+         };
+         return PipelineEvaluation {
+             outcome: FieldOutcome::Deny {

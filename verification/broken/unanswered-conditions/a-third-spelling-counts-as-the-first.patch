@@ -1,0 +1,14 @@
+Breaks: a_header_under_two_spellings_is_noted_as_ambiguous
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -144,7 +144,8 @@
+     let mut written = HashSet::with_capacity(headers.len());
+     for (name, value) in headers {
+         let key = format!("{prefix}{}", name.to_ascii_lowercase());
+-        if written.insert(key.clone()) {
++        written.insert(key.clone());
++        if !bag.contains(&key) {
+             bag.set(key, value.clone());
+         } else {
+             bag.set_ambiguous(key);

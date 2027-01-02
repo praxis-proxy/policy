@@ -1,0 +1,13 @@
+Breaks: result is Pass ==> !denied
+
+--- a/crates/ppe-core/src/revocation/coverage.rs
++++ b/crates/ppe-core/src/revocation/coverage.rs
+@@ -80,7 +80,7 @@
+     checker_ran: bool,
+     denied: bool,
+ ) -> Ruling {
+-    if denied {
++    if denied && checker_ran {
+         return Ruling::Refused;
+     }
+     if !checker_ran {

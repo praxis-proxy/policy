@@ -1,0 +1,13 @@
+Breaks: a_jwt_for_someone_or_somewhere_else_is_refused_and_not_cached
+
+--- a/crates/builtins/src/plugins/delegator_oauth/delegator.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/delegator.rs
+@@ -809,7 +809,7 @@
+             require_permissions(&effective_scopes).map_err(|violation| *violation)?;
+         }
+ 
+-        let jwt_scopes = if self.typed.strict_response_validation {
++        let jwt_scopes = if self.typed.strict_response_validation && self.cache.is_none() {
+             let caller_identity = match payload.subject() {
+                 DelegationSubject::User => ext
+                     .security

@@ -1,0 +1,13 @@
+Breaks: too_deep_is_recorded_for_either_entry
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -101,7 +101,7 @@
+         llm_request: Option<Arc<serde_json::Value>>,
+         args: Option<Arc<serde_json::Value>>,
+     ) -> Self {
+-        let too_deep = [&llm_request, &args]
++        let too_deep = [&args]
+             .into_iter()
+             .flatten()
+             .any(|value| exceeds_depth(value, MAX_STRUCTURED_DEPTH));

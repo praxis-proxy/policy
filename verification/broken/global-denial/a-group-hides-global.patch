@@ -1,0 +1,13 @@
+Breaks: no_route_lifts_a_denial_of_the_global_policy
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1382,7 +1382,7 @@
+             // by field; the resulting CompiledRoute represents the route's
+             // effective policy in evaluation order.
+             let mut effective = CompiledRoute::new(&route_key);
+-            if let Some(layer) = state.global_layer.clone() {
++            if let Some(layer) = state.global_layer.clone().filter(|_| bundles.is_empty()) {
+                 let source = format!("global (inherited by route '{route_key}')");
+                 reject_unknown_field_paths(entity_type, &source, &layer)?;
+                 reject_writes_to_read_only_fields(entity_type, &source, &layer)?;

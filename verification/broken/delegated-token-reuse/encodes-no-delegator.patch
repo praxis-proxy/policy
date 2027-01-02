@@ -1,0 +1,12 @@
+Breaks: fed(*final(self)) == fed(*old(self)) + encoding(*delegation)
+
+--- a/crates/builtins/src/delegation_key.rs
++++ b/crates/builtins/src/delegation_key.rs
+@@ -220,7 +220,6 @@
+     ))]
+     fn delegation(&mut self, delegation: &Delegation<'_>) {
+         self.text(delegation.domain);
+-        self.text(delegation.instance);
+         self.text(delegation.token_endpoint);
+         self.text(delegation.client_id);
+         self.tag(delegation.subject);

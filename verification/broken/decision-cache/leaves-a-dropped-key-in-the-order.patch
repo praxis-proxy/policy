@@ -1,0 +1,14 @@
+Breaks: dropping_what_expired_keeps_the_rest_as_it_was
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs
+@@ -79,7 +79,7 @@
+ /// keep `max_entries` modest; see the module comment.
+ #[cfg_attr(verus, verus_verify(external_body))]
+ pub(super) fn forget(order: &mut VecDeque<CacheKey>, key: &CacheKey) {
+-    if let Some(index) = order.iter().position(|held| held == key) {
+-        order.remove(index);
++    if order.front() == Some(key) {
++        order.pop_front();
+     }
+ }

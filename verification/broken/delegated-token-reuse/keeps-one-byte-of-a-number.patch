@@ -1,0 +1,11 @@
+Breaks: numbers_keep_their_order_of_bytes
+
+--- a/crates/builtins/src/delegation_key/plumbing.rs
++++ b/crates/builtins/src/delegation_key/plumbing.rs
+@@ -53,5 +53,5 @@
+         bytes@ == eight(value),
+ ))]
+ pub(super) fn number(value: u64) -> [u8; 8] {
+-    value.to_le_bytes()
++    [value as u8, 0, 0, 0, 0, 0, 0, 0]
+ }

@@ -1,0 +1,13 @@
+Breaks: route_capabilities_hold_beside_route_settings
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1859,7 +1859,7 @@
+     capabilities.extend(crate::dispatch_plan::route_capability_union(
+         &route,
+         plugin_registry,
+-        phase == Phase::Pre,
++        true,
+     ));
+     // Every synthetic policy handler (the entity-less HTTP catch-all, per-entity
+     // routes, and defaults) is granted `read_headers` and `read_query` so `http.*` request

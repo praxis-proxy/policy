@@ -1,0 +1,13 @@
+Breaks: final(current).metadata == returned.metadata
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -221,7 +221,7 @@
+     let published = returned.metadata.take();
+     merge(current, returned, grants);
+ 
+-    if grants.publish_metadata && published.is_some() {
++    if grants.publish_metadata && published.is_some() && current.metadata.is_none() {
+         current.metadata = published;
+     }
+     Ok(())

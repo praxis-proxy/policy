@@ -1,0 +1,13 @@
+Breaks: ruling is Excuse ==> ruling ==
+
+--- a/crates/ppe-core/src/executor/ruling.rs
++++ b/crates/ppe-core/src/executor/ruling.rs
+@@ -75,7 +75,7 @@
+         Ending::Lost if can_block => Ruling::Halt,
+         Ending::Failed if can_block && matches!(on_error, OnError::Fail) => Ruling::Halt,
+         Ending::Failed | Ending::Lost => Ruling::Excuse {
+-            disables: matches!(on_error, OnError::Disable),
++            disables: !matches!(on_error, OnError::Fail),
+         },
+     }
+ }

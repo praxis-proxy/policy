@@ -1,0 +1,13 @@
+Breaks: a_backend_meets_a_narrowed_constraint_if_it_meets_both
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -134,7 +134,7 @@
+         let on_empty = match (self.is_empty(), other.is_empty()) {
+             (true, _) => other.on_empty,
+             (false, true) => self.on_empty,
+-            (false, false) => strictest(self.on_empty, other.on_empty),
++            (false, false) => { let _ = strictest(self.on_empty, other.on_empty); other.on_empty },
+         };
+         Ok(Self {
+             allow_models: common(self.allow_models.as_ref(), other.allow_models.as_ref()),

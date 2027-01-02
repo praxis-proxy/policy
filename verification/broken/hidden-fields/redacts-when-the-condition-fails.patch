@@ -1,0 +1,15 @@
+Breaks: after is Next ==> leaves(*stage, *bag, old(self).value, final(self).value)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -110,8 +110,8 @@
+             Stage::Redact {
+                 condition: Some(condition),
+             } => match holds(condition, bag) {
+-                Ok(true) => self.replace(redacted()),
+-                Ok(false) => {
++                Ok(false) => self.replace(redacted()),
++                Ok(true) => {
+                     #[cfg(verus)]
+                     proof! {
+                         a_condition_that_fails_hides_nothing(*condition, *bag);

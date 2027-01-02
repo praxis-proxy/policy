@@ -1,0 +1,13 @@
+Breaks: out is Ok <==> is_accepted(*call)
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -143,7 +143,7 @@
+         Err(Rejection::RequestId)
+     } else if sent.method != call.method {
+         Err(Rejection::Method)
+-    } else if sent.tool != call.tool {
++    } else if sent.tool != sent.tool {
+         Err(Rejection::Tool)
+     } else if sent.arguments != call.arguments {
+         Err(Rejection::Arguments)

@@ -1,0 +1,13 @@
+Breaks: a_rule_after_a_plugin_needs_to_find_its_call
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -842,7 +842,7 @@
+                     self.fields_changed(phase)
+                         .store(part.is_some(), Ordering::Release);
+                     // This also denies if what the rules read is gone.
+-                    read(identity).map_err(denial)?
++                    read(identity).unwrap_or_default()
+                 },
+             }
+         };

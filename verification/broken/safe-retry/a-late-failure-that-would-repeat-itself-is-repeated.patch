@@ -1,0 +1,12 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -308,6 +308,7 @@
+         if Instant::now() >= attempt_deadline {
+             if let Err(error) = &result
+                 && !policy.should_retry(error)
++                && !policy.retry_delivered
+             {
+                 return Err((HttpTransportError::Timeout, attempt));
+             }

@@ -1,0 +1,12 @@
+Breaks: equality_is_typed_while_ordering_coerces_numeric_strings
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -521,6 +521,7 @@
+         AttributeValue::Int(a) => i64_as_exact_f64(*a),
+         AttributeValue::Float(a) => finite_f64(*a),
+         AttributeValue::String(s) => coerce_f64_numeric_string(s),
++        AttributeValue::Bool(b) => Some(f64::from(u8::from(*b))),
+         _ => None,
+     }
+ }

@@ -1,0 +1,13 @@
+Breaks: only_the_same_question_is_answered_from_the_cache
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -216,7 +216,7 @@
+         bag: &AttributeBag,
+         structured: &StructuredInput,
+     ) -> Result<PdpDecision, PdpError> {
+-        let key = CacheKey::for_evaluation(call, bag, structured).map_err(|error| {
++        let key = CacheKey::for_evaluation(call, bag, &StructuredInput::default()).map_err(|error| {
+             tracing::error!(alarm = "policy_crypto_failure", op = "pdp_cache_key", %error);
+             PdpError::Dispatch("PDP cache key hashing failed".to_owned())
+         })?;

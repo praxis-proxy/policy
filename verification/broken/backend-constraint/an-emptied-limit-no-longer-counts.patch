@@ -1,0 +1,12 @@
+Breaks: a_backend_meets_a_narrowed_constraint_if_it_meets_both
+
+--- a/crates/ppe-core/src/extensions/routing.rs
++++ b/crates/ppe-core/src/extensions/routing.rs
+@@ -299,6 +299,7 @@
+ /// The values both allow-sets hold, sorted and de-duplicated. `None` allows
+ /// every value. An empty result is kept: it means that nothing qualifies.
+ fn common(a: Option<&Vec<String>>, b: Option<&Vec<String>>) -> Option<Vec<String>> {
++    let a = a.filter(|v| !v.is_empty());
+     let (Some(a), Some(b)) = (a, b) else {
+         return a.or(b).map(|only| union(only, &[]));
+     };

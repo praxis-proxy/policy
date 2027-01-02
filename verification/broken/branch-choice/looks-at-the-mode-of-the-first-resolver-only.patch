@@ -1,0 +1,24 @@
+Breaks: every_resolver_of_every_chosen_group_has_to_accept
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6513,7 +6513,7 @@
+         use crate::identity::conditional::PlanStep;
+         use crate::plugin::PluginMode;
+ 
+-        let invalid = run.iter().find_map(|step| {
++        let invalid = run.iter().take(1).find_map(|step| {
+             let (PlanStep::Ready(entry) | PlanStep::Override { base: entry, .. }) = step;
+             let mode = entry.plugin_ref.mode();
+             (!matches!(mode, PluginMode::Sequential | PluginMode::Disabled))
+@@ -6551,7 +6551,9 @@
+                     .ok_or_else(|| {
+                         format!("resolver `{}` has no `identity.resolve` handler", step.name)
+                     })?;
+-                if let Some(how) = weakened(policy_config, entry) {
++                if let Some(how) = weakened(policy_config, entry)
++                    .filter(|_| steps.first().is_some_and(|first| first.name == step.name))
++                {
+                     return Err(format!("resolver `{}` {how}", step.name));
+                 }
+                 let resolved = config::resolved_step(&step.name, step.config_override.as_ref());

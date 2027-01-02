@@ -1,0 +1,35 @@
+Breaks: same_request_line(canonical, merged)
+
+--- a/crates/ppe-core/src/extensions/http.rs
++++ b/crates/ppe-core/src/extensions/http.rs
+@@ -109,6 +109,10 @@
+ /// views, `Debug`, and serialization.
+ #[derive(Clone, Default, Deserialize)]
+ pub struct HttpExtension {
++    /// A new field that no rule names.
++    #[serde(skip)]
++    pub added_later: Option<String>,
++
+     /// HTTP request headers (inbound from caller).
+     #[serde(default)]
+     pub request_headers: HashMap<String, String>,
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -405,6 +405,7 @@
+             filtered.http = Some(Arc::clone(http));
+         } else if read_headers {
+             filtered.http = Some(Arc::new(HttpExtension {
++                added_later: http.added_later.clone(),
+                 request_headers: http.redacted_request_headers().into_owned(),
+                 client_address: http.client_address.clone(),
+                 secret_headers: http.secret_headers.clone(),
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -641,6 +641,7 @@
+     // Without a canonical http slot there is no request line to preserve, so
+     // the returned headers stand on their own.
+     let mut merged = copy_or_default(canonical);
++    merged.added_later = owned.added_later;
+     merged.request_headers = merge_request_headers(&merged, owned.request_headers);
+     merged.response_headers = owned.response_headers;
+     Some(Arc::new(merged))

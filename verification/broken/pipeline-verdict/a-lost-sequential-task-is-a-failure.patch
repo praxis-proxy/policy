@@ -1,0 +1,13 @@
+Breaks: a_plugin_whose_task_is_lost_changes_nothing
+
+--- a/crates/ppe-core/src/executor/failure.rs
++++ b/crates/ppe-core/src/executor/failure.rs
+@@ -83,7 +83,7 @@
+         let message = "task ended without a result".to_owned();
+         Self {
+             code: "executor_invariant",
+-            ending: Ending::Lost,
++            ending: Ending::Failed,
+             error: execution(plugin_name, message.clone(), Some("lost")),
+             reason: format!("Plugin '{plugin_name}' {message}; cannot attribute an allow"),
+             record: message,

@@ -1,0 +1,12 @@
+Breaks: a_condition_without_an_answer_denies_in_every_place
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -622,6 +622,7 @@
+             FieldOutcome::Omit => {
+                 *modified |= omit_field(root, path.clone(), &mut omissions, plugins, phase).await;
+             },
++            FieldOutcome::Deny { .. } if source.len() < 99 => {},
+             FieldOutcome::Deny { reason, .. } => {
+                 outcome = Err(Decision::Deny {
+                     reason: Some(reason),

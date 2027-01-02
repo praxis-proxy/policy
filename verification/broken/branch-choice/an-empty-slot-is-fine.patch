@@ -1,0 +1,13 @@
+Breaks: result is None <==> all_completed(resolvers@) && slot_filled != Some(false)
+
+--- a/crates/ppe-core/src/identity/conditional/choice.rs
++++ b/crates/ppe-core/src/identity/conditional/choice.rs
+@@ -159,7 +159,7 @@
+         }
+         next += 1;
+     }
+-    if matches!(slot_filled, Some(false)) {
++    if matches!(slot_filled, Some(false)) && resolvers.is_empty() {
+         return Some(Fault::Slot);
+     }
+     None

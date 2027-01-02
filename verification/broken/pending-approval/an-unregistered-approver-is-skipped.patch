@@ -1,0 +1,19 @@
+Breaks: an_approver_that_is_not_registered_denies_the_calls_that_need_it
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -118,13 +118,7 @@
+             .elicitation_entries
+             .get(plugin_name)
+             .cloned()
+-            .ok_or_else(|| ElicitationError::Rejected {
+-                code: praxis_policy_apl_core::step::elicitation_codes::INVALID.to_owned(),
+-                reason: format!(
+-                    "{op}: plugin `{plugin_name}` is not registered for approvals, or could not \
+-                     be started for this route"
+-                ),
+-            })
++            .ok_or_else(|| ElicitationError::NotFound(format!("{op}: {plugin_name}")))
+     }
+ 
+     /// Common dispatch: invoke the resolved entry with `payload`, returns

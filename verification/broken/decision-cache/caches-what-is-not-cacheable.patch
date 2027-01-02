@@ -1,0 +1,12 @@
+Breaks: decision_cacheability_controls_reuse_for_allow_and_deny
+
+--- a/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/wrapper.rs
+@@ -229,7 +229,6 @@
+         // `insert_if_generation` drops the decision if a reload landed since.
+         let result = self.inner.evaluate_structured(call, bag, structured).await;
+         if let Ok(decision) = &result
+-            && decision.cacheable
+         {
+             self.insert_if_generation(key, decision.clone(), generation);
+         }

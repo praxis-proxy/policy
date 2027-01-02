@@ -1,0 +1,13 @@
+Breaks: contains_finds_a_whole_number_however_it_is_written
+
+--- a/crates/ppe-apl-cmf/src/payload.rs
++++ b/crates/ppe-apl-cmf/src/payload.rs
+@@ -241,7 +241,7 @@
+     // 2^63: the i64 range is [-2^63, 2^63), and both ends are exact doubles.
+     const I64_END: f64 = 9.223_372_036_854_776e18;
+     match n.as_f64() {
+-        Some(f) if n.is_f64() && f.fract() == 0.0 && (-I64_END..I64_END).contains(&f) => {
++        Some(f) if n.is_f64() && f.fract() == 0.0 && f < 0.0 && (-I64_END..I64_END).contains(&f) => {
+             (f as i64).to_string()
+         },
+         _ => n.to_string(),

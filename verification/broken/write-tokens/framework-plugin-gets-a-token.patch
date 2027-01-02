@@ -1,0 +1,14 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1196,6 +1196,9 @@
+             // Also sets write tokens for plugins with write capabilities.
+             let capabilities = &entry.plugin_ref.trusted_config().capabilities;
+             let mut filtered = filter_extensions(extensions, capabilities);
++            if entry.plugin_ref.is_framework_registered() {
++                filtered.http_write_token = Some(WriteToken::new());
++            }
+ 
+             // Set write tokens based on capabilities
+             if capabilities.contains("write_headers") {

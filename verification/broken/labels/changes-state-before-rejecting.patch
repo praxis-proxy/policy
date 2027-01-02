@@ -1,0 +1,12 @@
+Breaks: result is Err ==> *final(current) == *old(current)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -199,6 +199,7 @@
+     mut returned: OwnedExtensions,
+     grants: Grants,
+ ) -> Result<(), Rejection> {
++    current.custom = None;
+     check(current, &returned, grants)?;
+ 
+     if grants.narrow_credentials {

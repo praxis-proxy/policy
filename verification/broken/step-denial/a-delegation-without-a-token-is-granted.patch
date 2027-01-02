@@ -1,0 +1,21 @@
+Breaks: ignored_delegator_failure_denies_the_step
+
+--- a/crates/ppe-apl-runtime/src/delegation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/delegation_invoker.rs
+@@ -280,10 +280,12 @@
+         // mode that drops its output, hands back the payload unchanged.
+         // Nothing was minted, so nothing may be granted or applied.
+         let Some(tok) = resolved.delegated_token.clone() else {
+-            return Err(DelegationError::Dispatch(format!(
+-                "plugin `{}` minted no credential",
+-                step.plugin_name,
+-            )));
++            return Ok(DelegationOutcome {
++                decision: Decision::Allow,
++                granted_permissions: Vec::new(),
++                granted_audience: Some(step.plugin_name.clone()),
++                granted_expires_at: None,
++            });
+         };
+ 
+         {

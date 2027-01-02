@@ -1,0 +1,13 @@
+Breaks: a_refusal_without_a_violation_still_denies
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -103,7 +103,7 @@
+ pub(crate) fn verdict(asked: &RevocationCheck, result: PipelineResult) -> Option<PluginViolation> {
+     let check_point = asked.check_point();
+     let checker_ran = !result.decision_log.steps().is_empty();
+-    let denied = result.is_denied() || result.violation.is_some();
++    let denied = result.violation.is_some();
+     let nothing_vouched = BTreeSet::new();
+     let vouched = RevocationCheck::from_pipeline_result(&result)
+         .map_or(&nothing_vouched, RevocationCheck::vouched);

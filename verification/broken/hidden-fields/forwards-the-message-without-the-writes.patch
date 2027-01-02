@@ -1,0 +1,13 @@
+Breaks: resource_post_fetch_redact_content
+
+--- a/crates/ppe-apl-runtime/src/route_handler.rs
++++ b/crates/ppe-apl-runtime/src/route_handler.rs
+@@ -776,7 +776,7 @@
+                 }
+             }
+             Some::<Box<dyn PluginPayload>>(Box::new(updated))
+-        } else if decision.result_modified {
++        } else if decision.result_modified && decision.args_modified {
+             let mut updated = final_payload.clone();
+             if route_payload.result.is_some()
+                 && let Some(target) = updated.as_any_mut().downcast_mut::<MessagePayload>()

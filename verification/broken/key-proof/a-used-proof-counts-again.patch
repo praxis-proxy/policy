@@ -1,0 +1,14 @@
+Breaks: result is Again <==> old(self).remembers(id, now),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -372,9 +372,6 @@
+         #[cfg(verus)]
+         proof! { trusted::a_proof_id_is_a_lawful_key(); }
+         self.forget_expired(now);
+-        if self.until.contains_key(&id) {
+-            return Use::Again;
+-        }
+         if self.held.count(&id.0) >= capacity_per_key {
+             return Use::KeyIsFull;
+         }

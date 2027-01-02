@@ -49,7 +49,7 @@ plugins:
   - name: reader
     kind: reader
     hooks: [cmf.tool_pre_invoke]
-    capabilities: [read_workload, read_agent, read_subject]
+    capabilities: [read_workload, read_agent, read_subject, read_claims]
   - name: labeler
     kind: reader
     hooks: [cmf.tool_pre_invoke]
@@ -68,6 +68,12 @@ routes:
     authorization:
       pre_invocation:
         - "run(labeler)"
+        - "taint(secret, session)"
+  - tool: save_on_response
+    authorization:
+      pre_invocation:
+        - "run(reader)"
+      post_invocation:
         - "taint(secret, session)"
   - tool: send
     authorization:
@@ -137,6 +143,63 @@ async fn routes_that_read_different_identity_fields_share_a_session() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_response_belongs_to_the_session_of_its_request() {
+    let configured = format!("{POLICY}global: {{ session_store: {{ kind: memory }} }}\n");
+    for (policy, baseline) in [
+        (POLICY, None),
+        (POLICY, Some(&["read_labels"][..])),
+        (&configured, None),
+    ] {
+        for session in [
+            Session::Host,
+            Session::Credential,
+            Session::Asserted,
+            Session::Identity,
+        ] {
+            let store = Arc::new(MemorySessionStore::new());
+            let engine = engine_for(policy, baseline, store).await;
+            let response = request("save_on_response", session);
+            let saved = invoke(&engine, "cmf.tool_post_invoke", response).await;
+            assert!(saved.continue_processing, "the response must be allowed");
+
+            for send in ["send", "send_with_reader"] {
+                let sent = call(&engine, send, session).await;
+                assert!(
+                    !sent.continue_processing,
+                    "{send} must see the label that the response saved ({session:?} session)"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_scope_does_not_split_a_session() {
+    for session in [
+        Session::Host,
+        Session::Credential,
+        Session::Asserted,
+        Session::Identity,
+    ] {
+        let engine = engine(None).await;
+        let mut scoped = request("save", session);
+        let meta = scoped.meta.get_or_insert_default();
+        Arc::make_mut(meta).scope = Some("hr".to_owned());
+        let saved = call_with(&engine, scoped).await;
+        assert!(
+            saved.continue_processing,
+            "the saving route must be allowed"
+        );
+
+        let sent = call(&engine, "send", session).await;
+        assert!(
+            !sent.continue_processing,
+            "a request without the scope must see the saved label ({session:?} session)"
+        );
     }
 }
 
@@ -406,6 +469,14 @@ async fn engine_with(
     baseline: Option<&[&str]>,
     session_store: Arc<dyn SessionStore>,
 ) -> Arc<PolicyEngine> {
+    engine_for(POLICY, baseline, session_store).await
+}
+
+async fn engine_for(
+    policy: &str,
+    baseline: Option<&[&str]>,
+    session_store: Arc<dyn SessionStore>,
+) -> Arc<PolicyEngine> {
     let engine = Arc::new(PolicyEngine::default());
     engine.register_factory("reader", Box::new(ReaderFactory));
     register_apl(
@@ -423,7 +494,7 @@ async fn engine_with(
             }),
         },
     );
-    engine.load_config_yaml(POLICY).expect("the policy loads");
+    engine.load_config_yaml(policy).expect("the policy loads");
     engine.initialize().await.expect("the engine starts");
     engine
 }
@@ -433,11 +504,15 @@ async fn call(engine: &PolicyEngine, tool: &str, session: Session) -> PipelineRe
 }
 
 async fn call_with(engine: &PolicyEngine, request: Extensions) -> PipelineResult {
+    invoke(engine, "cmf.tool_pre_invoke", request).await
+}
+
+async fn invoke(engine: &PolicyEngine, hook: &str, request: Extensions) -> PipelineResult {
     let payload = MessagePayload {
         message: Message::text(Role::User, "hi"),
     };
     let (result, _background) = engine
-        .invoke_named::<CmfHook>("cmf.tool_pre_invoke", payload, request, None)
+        .invoke_named::<CmfHook>(hook, payload, request, None)
         .await;
     result
 }

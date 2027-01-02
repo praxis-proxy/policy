@@ -1,0 +1,13 @@
+Breaks: only_the_same_question_is_hashed_from_the_same_bytes
+
+--- a/crates/ppe-core/src/pdp/decision_cache/key.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/key.rs
+@@ -134,7 +134,7 @@
+         },
+         AttributeValue::Float(v) => {
+             hasher.absorb([2_u8])?;
+-            hasher.absorb(v.to_bits().to_be_bytes())?;
++            hasher.absorb((*v as f32).to_bits().to_be_bytes())?;
+         },
+         AttributeValue::String(v) => {
+             hasher.absorb([3_u8])?;

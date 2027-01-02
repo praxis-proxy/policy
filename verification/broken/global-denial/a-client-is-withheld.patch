@@ -1,0 +1,12 @@
+Breaks: a_policy_reads_the_client_and_workloads_that_no_plugin_declares
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -616,7 +616,6 @@
+         "read_permissions",
+         "read_teams",
+         "read_claims",
+-        "read_client",
+         "read_workload",
+         "read_labels",
+         "read_delegation",

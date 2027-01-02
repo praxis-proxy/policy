@@ -1,0 +1,15 @@
+Breaks: an_active_token_vouches_for_no_other_slot
+
+--- a/crates/builtins/src/plugins/oauth_introspection/checker.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/checker.rs
+@@ -114,7 +114,9 @@
+         PluginResult::modify_payload(
+             statuses
+                 .into_iter()
+-                .fold(check.clone(), |answered, (slot, _)| answered.vouch(slot)),
++                .fold(check.clone(), |answered, _| {
++                    check.slots().iter().fold(answered, |a, &slot| a.vouch(slot))
++                }),
+         )
+     }
+ }

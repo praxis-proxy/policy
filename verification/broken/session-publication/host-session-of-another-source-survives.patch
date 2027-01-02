@@ -1,0 +1,13 @@
+Breaks: a_host_session_is_cleared_whatever_its_source_and_entry_point
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -416,7 +416,7 @@
+     /// session is present.
+     pub(crate) fn without_session(mut self) -> Self {
+         if let Some(security) = self.security.as_ref()
+-            && security.session.is_some()
++            && security.session.as_ref().is_some_and(|s| s.source == super::SessionSource::Agent)
+         {
+             let mut security = (**security).clone();
+             security.session = None;

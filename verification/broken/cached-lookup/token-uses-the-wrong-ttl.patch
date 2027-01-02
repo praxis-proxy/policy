@@ -1,0 +1,13 @@
+Breaks: an_entry_stops_being_reused_once_it_expires
+
+--- a/crates/builtins/src/token_lookup/cache.rs
++++ b/crates/builtins/src/token_lookup/cache.rs
+@@ -244,7 +244,7 @@
+         match &answer {
+             Some(record) if !expired => {
+                 if let Ok(mut hits) = self.hits.write() {
+-                    let ttl_ms = self.config.ttl_secs.saturating_mul(1000);
++                    let ttl_ms = self.config.ttl_secs.saturating_mul(60_000);
+                     let ttl_end = after(asked, ttl_ms);
+                     let until = record.expires_at.map_or(ttl_end, |end| end.min(ttl_end));
+                     hits.put(

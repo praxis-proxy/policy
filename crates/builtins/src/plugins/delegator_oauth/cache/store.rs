@@ -777,6 +777,24 @@ mod tests {
         assert_eq!(&*served.mint.token.token, "fresh");
     }
 
+    /// Otherwise a token in steady use would outlive the ceiling.
+    #[tokio::test]
+    async fn use_does_not_extend_the_life_of_an_entry() {
+        let cache = DelegatedTokenCache::new(enabled_config()).unwrap().unwrap();
+        let key = key_for(&cache, "alice-token");
+        let mut times = Vec::new();
+        for _ in 0..4 {
+            let served = cache
+                .get_or_mint::<MintFailed, _>(key, async { Ok(mint_lasting(7200, "token")) })
+                .await
+                .unwrap();
+            times.push((served.minted_at, served.mint.token.expires_at));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        times.dedup();
+        assert_eq!(times.len(), 1, "{times:?}");
+    }
+
     /// The bound is the flooding mitigation, so it has to hold against a
     /// burst of distinct keys rather than merely be configured.
     #[tokio::test]

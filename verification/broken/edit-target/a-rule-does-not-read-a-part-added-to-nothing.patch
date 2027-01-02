@@ -1,0 +1,13 @@
+Breaks: a_rule_after_a_plugin_reads_the_part_that_the_plugin_added
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -273,7 +273,7 @@
+                 })
+             },
+             Some(_) => None,
+-            None => self.text.then_some(Ok(kind)),
++            None => (self.text && self.had_text).then_some(Ok(kind)),
+         }
+     }
+ 

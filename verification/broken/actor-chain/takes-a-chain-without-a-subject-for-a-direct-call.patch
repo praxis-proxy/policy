@@ -1,0 +1,13 @@
+Breaks: result == Ok::<_, ActorChainError>(None) <==> act_claim(*claims) is None
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -118,7 +118,7 @@
+     let mut actors = actors(outermost)?;
+     let origin = match origin {
+         Some(id) if !id.is_empty() => id,
+-        _ => return Err(ActorChainError::NoOrigin),
++        _ => return Ok(None),
+     };
+ 
+     let issued_at = issued_at(claims, now);

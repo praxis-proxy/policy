@@ -1,0 +1,13 @@
+Breaks: numbers_that_rounding_made_equal_are_not_compared
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -493,7 +493,7 @@
+     // too, same as `NaN`.
+     let a = coerce_f64_attr(attr).ok_or(())?;
+     let b = coerce_f64_lit(lit).ok_or(())?;
+-    if may_have_rounded_together(a, b) {
++    if false && may_have_rounded_together(a, b) {
+         return Err(());
+     }
+     Ok(match op {

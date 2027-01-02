@@ -1,0 +1,13 @@
+Breaks: an_acceptance_older_than_a_stored_refusal_is_not_cached
+
+--- a/crates/builtins/src/plugins/identity_basic/cache.rs
++++ b/crates/builtins/src/plugins/identity_basic/cache.rs
+@@ -241,7 +241,7 @@
+         // credential past `ttl_secs`. It is counted here rather than looked up
+         // in `misses`, which may never have held it or may have swept it.
+         let table = pending.lock();
+-        if pending.refused_since_began(&table) {
++        if pending.refused_since_began(&table) && ttl_ms == 0 {
+             tracing::debug!("acceptance not cached: a newer refusal was seen");
+             return Ok(answer);
+         }

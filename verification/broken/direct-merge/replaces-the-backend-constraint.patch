@@ -1,0 +1,16 @@
+Breaks: narrows_backends(old(current)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -528,10 +528,7 @@
+         current.security = merge_labels(current.security.take(), owned.security);
+     }
+     if grants.write_candidate_constraint {
+-        current.candidate_constraint = narrow_candidates(
+-            current.candidate_constraint.take(),
+-            owned.candidate_constraint,
+-        );
++        current.candidate_constraint = owned.candidate_constraint.map(Arc::new);
+     }
+     if grants.append_delegation {
+         current.delegation = merge_delegation(current.delegation.take(), owned.delegation);

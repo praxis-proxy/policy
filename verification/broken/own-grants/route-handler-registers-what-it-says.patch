@@ -1,0 +1,13 @@
+Breaks: only_what_the_policy_gives_counts_however_a_plugin_is_installed
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -5017,7 +5017,7 @@
+         };
+         let plugin_ref = Arc::new(crate::registry::PluginRef::new_framework(
+             handler.clone(),
+-            config,
++            { let _ = config; handler.config().clone() },
+         ));
+         let entry = crate::registry::HookEntry {
+             plugin_ref,

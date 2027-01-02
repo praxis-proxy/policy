@@ -1,0 +1,13 @@
+Breaks: is_the_choice(exclusive, answers@, result)
+
+--- a/crates/ppe-core/src/identity/conditional/choice.rs
++++ b/crates/ppe-core/src/identity/conditional/choice.rs
+@@ -113,7 +113,7 @@
+         return Choice::Ambiguous(held);
+     }
+     match (held.pop(), fallback) {
+-        (Some(branch), _) | (None, Some(branch)) => Choice::Run(branch),
++        (_, Some(branch)) | (Some(branch), None) => Choice::Run(branch),
+         (None, None) => Choice::NoBranch,
+     }
+ }

@@ -1,0 +1,13 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/extensions/filter.rs
++++ b/crates/ppe-core/src/extensions/filter.rs
+@@ -412,7 +412,7 @@
+                 status: http.status,
+                 method: http.method.clone(),
+                 path: http.path.clone(),
+-                query: read_query.then(|| http.query.clone()).flatten(),
++                query: http.query.clone(),
+                 host: http.host.clone(),
+                 scheme: http.scheme.clone(),
+             }));

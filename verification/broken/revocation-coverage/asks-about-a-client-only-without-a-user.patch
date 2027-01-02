@@ -1,0 +1,13 @@
+Breaks: result@.contains(slot) <==> carries(security, slot)
+
+--- a/crates/ppe-core/src/revocation/coverage.rs
++++ b/crates/ppe-core/src/revocation/coverage.rs
+@@ -51,7 +51,7 @@
+         if security.subject.is_some() {
+             slots.insert(IdentitySlot::Subject);
+         }
+-        if security.client.is_some() {
++        if security.client.is_some() && security.subject.is_none() {
+             slots.insert(IdentitySlot::Client);
+         }
+         if security.caller_workload.is_some() {

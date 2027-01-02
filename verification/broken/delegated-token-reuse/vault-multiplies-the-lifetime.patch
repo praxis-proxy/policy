@@ -1,0 +1,12 @@
+Breaks: cache_isolates_identities_audiences_and_subject_modes
+
+--- a/crates/builtins/src/plugins/delegator_vault/delegator.rs
++++ b/crates/builtins/src/plugins/delegator_vault/delegator.rs
+@@ -210,6 +210,7 @@
+             auth.redact_sources();
+         }
+ 
++        typed.cache.ttl_seconds *= 100;
+         typed.cache.validate().map_err(|e| PluginError::Config {
+             message: format!("cache config invalid: {e}"),
+         })?;

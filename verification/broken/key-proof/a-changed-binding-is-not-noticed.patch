@@ -1,0 +1,11 @@
+Breaks: a_record_is_reused_only_for_the_same_use
+
+--- a/crates/builtins/src/fresh_proof/plumbing.rs
++++ b/crates/builtins/src/fresh_proof/plumbing.rs
+@@ -92,5 +92,5 @@
+ /// Whether two bindings are the same.
+ #[cfg_attr(verus, verus_verify(external_body))]
+ pub(super) fn same_binding(one: &KeyBinding, other: &KeyBinding) -> bool {
+-    one == other
++    one.method == other.method
+ }

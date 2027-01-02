@@ -1,0 +1,13 @@
+Breaks: a_condition_without_an_answer_denies_in_every_place
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -567,7 +567,7 @@
+     taints.extend(post_eval.taints);
+ 
+     RouteDecision {
+-        decision: post_eval.decision,
++        decision: Decision::Allow,
+         taints,
+         constraints: post_eval.constraints,
+         args_modified: false,

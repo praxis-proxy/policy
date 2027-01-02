@@ -1,0 +1,14 @@
+Breaks: result is Err ==> may_refuse(
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -255,6 +255,9 @@
+         return Err(Rejection::ImmutableSlot);
+     }
+ 
++    if returned.raw_credentials.is_some() && returned.request.is_some() {
++        return Err(Rejection::DelegatedToken);
++    }
+     if grants.read_labels && removes_label(current, returned) {
+         return Err(Rejection::LabelRemoved);
+     }

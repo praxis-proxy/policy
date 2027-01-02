@@ -1,0 +1,13 @@
+Breaks: self.replaced ==> outcome == FieldOutcome::Replace(self.value)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -145,7 +145,7 @@
+             !self.replaced ==> outcome is Pass,
+     ))]
+     pub(super) fn finish(self) -> FieldOutcome {
+-        if self.replaced {
++        if self.replaced && false {
+             FieldOutcome::Replace(self.value)
+         } else {
+             FieldOutcome::Pass

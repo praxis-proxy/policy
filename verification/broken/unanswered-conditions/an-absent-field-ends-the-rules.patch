@@ -1,0 +1,14 @@
+Breaks: a_condition_without_an_answer_denies_in_every_place
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -341,6 +341,9 @@
+     let mut args_modified = false;
+ 
+     for rule in &route.args {
++        if get_dotted(&payload.args, &rule.field).is_none() {
++            break;
++        }
+         if let Err(decision) = run_field_rule(
+             payload,
+             DispatchPhase::Pre,

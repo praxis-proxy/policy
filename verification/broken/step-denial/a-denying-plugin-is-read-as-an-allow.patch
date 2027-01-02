@@ -1,0 +1,13 @@
+Breaks: route_with_deny_plugin_surfaces_violation_through_route_decision
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -556,7 +556,7 @@
+ 
+         // Map deny: violation reason → APL deny reason; plugin code →
+         // rule_source for audit attribution.
+-        let mut decision = if result.is_denied() {
++        let mut decision = if result.is_denied() && matches!(invocation, PluginInvocation::Field { .. }) {
+             let (reason, rule_source) = match result.violation {
+                 Some(v) => (Some(v.reason), v.code),
+                 None => (None, "policy.forbidden".to_owned()),

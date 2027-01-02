@@ -1,0 +1,13 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1683,7 +1683,7 @@
+                 // Config-load rejects an approval here. A policy built in code
+                 // can still hold one, and a parallel step cannot suspend.
+                 let outcome = match outcome {
+-                    EffectOutcome::Pending(pending) => EffectOutcome::Halt(Decision::Deny {
++                    EffectOutcome::Pending(pending) if false => EffectOutcome::Halt(Decision::Deny {
+                         reason: Some(format!(
+                             "approval by `{}` cannot be awaited inside `parallel:` (fail-closed)",
+                             pending.plugin_name

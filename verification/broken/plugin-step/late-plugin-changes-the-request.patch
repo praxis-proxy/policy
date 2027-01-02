@@ -1,0 +1,20 @@
+Breaks: the_executor_changes_a_request_only_as_settle_says
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1382,6 +1382,15 @@
+                     Some(Failure::returned(plugin_name, e))
+                 },
+                 ContainedOutcome::Timeout(ctx) => {
++                    let mut kept = extensions.cow_copy();
++                    kept.custom = None;
++                    let returned = Returned {
++                        allows: true,
++                        extensions: Some(kept),
++                        session: None,
++                    };
++                    let _ignored =
++                        update::settle(extensions, returned, &entry.plugin_ref, can_modify);
+                     ctx_after = Some(ctx);
+                     Some(Failure::timed_out(plugin_name, timeout_dur))
+                 },

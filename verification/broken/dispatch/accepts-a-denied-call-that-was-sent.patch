@@ -1,0 +1,13 @@
+Breaks: out is Ok <==> is_accepted(*call)
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -124,7 +124,7 @@
+         out matches Err(reason) ==> is_true_of(reason, *call),
+ {
+     if !call.allowed {
+-        return if call.sent.is_empty() { Ok(()) } else { Err(Rejection::SentAfterDenial) };
++        return Ok(());
+     }
+     for i in 0..call.steps.len()
+         invariant

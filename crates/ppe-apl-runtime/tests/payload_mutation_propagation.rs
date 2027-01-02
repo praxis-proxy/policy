@@ -1160,6 +1160,68 @@ async fn missing_or_duplicate_prompts_deny_edits_and_field_readback() {
 }
 
 #[tokio::test]
+async fn a_plugin_stage_denies_if_its_settings_let_it_block() {
+    use praxis_policy_core::plugin::{OnError, PluginMode};
+
+    for mode in [
+        PluginMode::Sequential,
+        PluginMode::Transform,
+        PluginMode::Audit,
+        PluginMode::Concurrent,
+        PluginMode::FireAndForget,
+    ] {
+        for on_error in [OnError::Fail, OnError::Ignore, OnError::Disable] {
+            for target in [Target::DenyIfDispatched, Target::Fail] {
+                let yaml = format!(
+                    "engine_settings:\n  dispatch: policy\nplugins:\n  - name: gate\n    kind: gate\n    hooks: [cmf.tool_post_invoke]\n    mode: {mode}\n    on_error: {on_error}\nroutes:\n  - tool: '*'\n    result:\n      '**': 'redact | run(gate)'\n"
+                );
+                let mgr = manager_with_yaml(
+                    "gate",
+                    Box::new(RewriteFactory {
+                        target,
+                        hook: "cmf.tool_post_invoke",
+                    }),
+                    &yaml,
+                )
+                .await;
+                let extensions = Extensions {
+                    meta: Some(Arc::new(praxis_policy_core::extensions::MetaExtension {
+                        entity_type: Some("tool".to_owned()),
+                        entity_name: Some("get_employee".to_owned()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                let text = ContentPart::Text {
+                    text: "secret".to_owned(),
+                };
+                let (result, _background) = mgr
+                    .invoke_named::<CmfHook>(
+                        "cmf.tool_post_invoke",
+                        payload_of(Role::Tool, vec![text]),
+                        extensions,
+                        None,
+                    )
+                    .await;
+
+                let failed = matches!(target, Target::Fail);
+                let blocks = matches!(mode, PluginMode::Sequential | PluginMode::Concurrent)
+                    && (!failed || on_error == OnError::Fail);
+                let case = format!("mode {mode}, on_error {on_error}, failed {failed}");
+                assert_eq!(result.continue_processing, !blocks, "{case}");
+                if !blocks {
+                    assert_eq!(
+                        forwarded(&result).message.get_text_content(),
+                        "[REDACTED]",
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_redaction_stays_with_the_part_that_the_rule_read() {
     let result = |id: &str, ssn: &str| ContentPart::ToolResult {
         content: ToolResult {
@@ -1788,6 +1850,7 @@ enum Target {
     PrependNote(NoteId),
     RemoveFirstPart,
     MoveTextToPart,
+    Fail,
 }
 
 /// The call that an added part claims to belong to.
@@ -1816,6 +1879,10 @@ impl HookHandler<CmfHook> for RewritePlugin {
         _extensions: &Extensions,
         _ctx: &mut PluginContext,
     ) -> PluginResult<MessagePayload> {
+        assert!(
+            !matches!(self.target, Target::Fail),
+            "simulated plugin failure"
+        );
         if matches!(self.target, Target::Nothing) {
             return PluginResult::allow();
         }

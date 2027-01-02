@@ -406,6 +406,12 @@ impl MetadataExtension {
         self.0.iter().map(|(name, facts)| (name.as_str(), facts))
     }
 
+    /// Whether `later` still has every record here, unchanged.
+    pub(super) fn is_kept_by(&self, later: &Self) -> bool {
+        self.iter()
+            .all(|(name, facts)| later.get(name).is_some_and(|kept| kept == facts))
+    }
+
     pub(crate) fn install(
         &mut self,
         instance: &str,
@@ -931,6 +937,7 @@ fn multiply_decimal_digits(digits: &mut Vec<u8>, factor: u8) {
 #[allow(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
+    use crate::extensions::update::{self, Grants};
     use crate::extensions::{Capability, Extensions, MutabilityTier, SlotName, filter_extensions};
     use serde_json::json;
     use std::collections::HashSet;
@@ -1560,22 +1567,134 @@ mod tests {
         appended
             .install_metadata("region", "metadata/http", success(json!("eu")))
             .expect("a second instance installs");
-        assert!(canonical.validate_immutable_with_metadata(&appended.cow_copy(), true));
+        assert!(may_publish(&canonical, &appended));
 
         let mut removed = Extensions::default();
         removed
             .install_metadata("region", "metadata/http", success(json!("eu")))
             .expect("replacement fixture installs");
-        assert!(!canonical.validate_immutable_with_metadata(&removed.cow_copy(), true));
+        assert!(!may_publish(&canonical, &removed));
 
         let mut replaced = Extensions::default();
         replaced
             .install_metadata("account", "metadata/http", success(json!(false)))
             .expect("replacement fixture installs");
-        assert!(!canonical.validate_immutable_with_metadata(&replaced.cow_copy(), true));
+        assert!(!may_publish(&canonical, &replaced));
 
         let dropped = Extensions::default();
-        assert!(!canonical.validate_immutable_with_metadata(&dropped.cow_copy(), true));
+        assert!(!may_publish(&canonical, &dropped));
+    }
+
+    #[test]
+    fn a_record_is_kept_only_when_no_field_of_it_changes() {
+        // Neighbors that a comparison as `f64` could not tell apart.
+        let number = |text: &str| -> Value { serde_json::from_str(text).expect("a JSON number") };
+        let (value, near) = (number("9007199254740993"), number("9007199254740992"));
+        let later = |nanoseconds| Some(instant() + chrono::Duration::nanoseconds(nanoseconds));
+        let source = |instance: &str, kind: &str| {
+            Some(MetadataSource {
+                instance: instance.to_owned(),
+                kind: kind.to_owned(),
+            })
+        };
+        let record = AcquiredFacts {
+            cache: MetadataCacheDisposition::Stale,
+            error_code: Some("metadata.timeout".to_owned()),
+            fetched_at: later(5),
+            numbers_validated: true,
+            outcome: MetadataOutcome::Error,
+            source: source("account", "metadata/http"),
+            stale: true,
+            status: Some(200),
+            value: Some(json!({ "id": value.clone() })),
+        };
+        let slot = |facts: &AcquiredFacts| {
+            MetadataExtension(BTreeMap::from([
+                ("account".to_owned(), record.clone()),
+                ("owner".to_owned(), facts.clone()),
+            ]))
+        };
+        let cache = |cache| AcquiredFacts {
+            cache,
+            ..record.clone()
+        };
+        let error_code = |code: Option<&str>| AcquiredFacts {
+            error_code: code.map(str::to_owned),
+            ..record.clone()
+        };
+        let fetched_at = |fetched_at| AcquiredFacts {
+            fetched_at,
+            ..record.clone()
+        };
+        let from = |source| AcquiredFacts {
+            source,
+            ..record.clone()
+        };
+        let status = |status| AcquiredFacts {
+            status,
+            ..record.clone()
+        };
+        let holding = |value| AcquiredFacts {
+            value,
+            ..record.clone()
+        };
+        let changed = [
+            cache(MetadataCacheDisposition::Hit),
+            error_code(None),
+            error_code(Some("metadata.other")),
+            fetched_at(None),
+            fetched_at(later(0)),
+            fetched_at(later(6)),
+            from(None),
+            from(source("account", "metadata/forged")),
+            from(source("other", "metadata/http")),
+            status(None),
+            status(Some(500)),
+            holding(None),
+            holding(Some(json!({ "id": near.clone() }))),
+            AcquiredFacts {
+                outcome: MetadataOutcome::Success,
+                ..record.clone()
+            },
+            AcquiredFacts {
+                stale: false,
+                ..record.clone()
+            },
+            AcquiredFacts {
+                cache: MetadataCacheDisposition::Hit,
+                stale: false,
+                ..record.clone()
+            },
+        ];
+
+        let alone = MetadataExtension(BTreeMap::from([("account".to_owned(), record.clone())]));
+        assert!(slot(&record).is_kept_by(&slot(&record)));
+        let unmarked = AcquiredFacts {
+            numbers_validated: false,
+            ..record.clone()
+        };
+        assert!(
+            slot(&record).is_kept_by(&slot(&unmarked))
+                && slot(&unmarked).is_kept_by(&slot(&record)),
+            "the validation marker is not part of a record"
+        );
+        assert!(alone.is_kept_by(&slot(&record)), "a record may be added");
+        assert!(!slot(&record).is_kept_by(&alone), "but not removed");
+        assert!(!slot(&record).is_kept_by(&MetadataExtension::default()));
+        assert!(
+            !slot(&holding(Some(value))).is_kept_by(&slot(&holding(Some(near)))),
+            "a bare number is compared exactly too"
+        );
+        for facts in &changed {
+            assert!(
+                !slot(&record).is_kept_by(&slot(facts)),
+                "rewritten to {facts:?}"
+            );
+            assert!(
+                !slot(facts).is_kept_by(&slot(&record)),
+                "rewritten from {facts:?}"
+            );
+        }
     }
 
     #[test]
@@ -1802,6 +1921,16 @@ mod tests {
         "2026-10-19T12:00:00Z"
             .parse()
             .expect("a literal RFC3339 instant")
+    }
+
+    /// Whether the framework handler that publishes metadata may turn `canonical`
+    /// into `returned`.
+    fn may_publish(canonical: &Extensions, returned: &Extensions) -> bool {
+        let grants = Grants {
+            publish_metadata: true,
+            ..Grants::default()
+        };
+        update::apply(&mut canonical.clone(), returned.cow_copy(), grants).is_ok()
     }
 
     fn success(value: Value) -> AcquiredFacts {

@@ -1,0 +1,19 @@
+Breaks: when_unorderable_amount_is_fail_closed
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1176,13 +1176,7 @@
+             // An unorderable condition Denies: skipping would drop a
+             // gate that never finished evaluating.
+             match eval_expression(condition, bag) {
+-                Ok(false) => return EffectOutcome::Continue,
+-                Err(err) => {
+-                    return EffectOutcome::Halt(Decision::Deny {
+-                        reason: Some(err.reason()),
+-                        rule_source: source.clone(),
+-                    });
+-                },
++                Ok(false) | Err(_) => return EffectOutcome::Continue,
+                 Ok(true) => {},
+             }
+             run_body(

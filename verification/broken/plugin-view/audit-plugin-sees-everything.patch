@@ -1,0 +1,14 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1573,7 +1573,8 @@
+             let ctx = ctx_table.snapshot_context(plugin_id);
+             // Filter extensions per plugin — read-only, no write tokens.
+             let capabilities = &entry.plugin_ref.trusted_config().capabilities;
+-            let mut filtered = filter_extensions(extensions, capabilities);
++            let _ = capabilities;
++            let mut filtered = extensions.clone();
+             // Refused here: this phase's work is cancelled or discarded
+             // when the pipeline short-circuits, and an external act is not.
+             filtered.effect_log = EffectLogSlot::not_permitted(

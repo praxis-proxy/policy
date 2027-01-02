@@ -1,0 +1,19 @@
+Breaks: a_pipeline_rules_as_mode_and_on_error_say
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1646,10 +1646,11 @@
+             .zip(&on_error_by_idx)
+             .map(|(outcome, &on_error)| {
+                 let ending = match outcome {
+-                    BranchOutcome::Completed(BranchData::Allow) => Ending::Allowed,
++                    BranchOutcome::Completed(BranchData::Allow | BranchData::Error(_)) => {
++                        Ending::Allowed
++                    },
+                     BranchOutcome::Completed(BranchData::Deny(_)) => Ending::Denied,
+-                    BranchOutcome::Completed(BranchData::Error(_))
+-                    | BranchOutcome::TimedOut
++                    BranchOutcome::TimedOut
+                     | BranchOutcome::Panicked(_) => Ending::Failed,
+                     // Cancelled because another branch short-circuited the
+                     // phase: an intentional abort, not a crash.

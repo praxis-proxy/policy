@@ -1,0 +1,13 @@
+Breaks: varying_only_the_actor_role_misses
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -362,7 +362,7 @@
+         subject: subject_tag,
+         // The load-bearing component; see the module docs.
+         credential: anchor,
+-        actor_role,
++        actor_role: actor_role.and(None),
+         actor_token: payload.actor_token(),
+         // What the token is minted *for*. `target_audience` is the
+         // component whose omission is FastMCP CVE-2025-69196.

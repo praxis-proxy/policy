@@ -1,0 +1,14 @@
+Breaks: same_request_line(canonical, merged)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -641,6 +641,9 @@
+     // Without a canonical http slot there is no request line to preserve, so
+     // the returned headers stand on their own.
+     let mut merged = copy_or_default(canonical);
++    if merged.secret_headers.markers.is_empty() {
++        merged.secret_headers = owned.secret_headers;
++    }
+     merged.request_headers = merge_request_headers(&merged, owned.request_headers);
+     merged.response_headers = owned.response_headers;
+     Some(Arc::new(merged))

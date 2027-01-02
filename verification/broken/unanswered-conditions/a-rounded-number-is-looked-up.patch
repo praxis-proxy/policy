@@ -1,0 +1,13 @@
+Breaks: in_looks_a_value_up_as_the_list_keeps_it
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -438,7 +438,7 @@
+     reason = "`f` is whole and below 2^53, so the casts are exact"
+ )]
+ fn whole_number_text(f: f64) -> Option<String> {
+-    (f.fract() == 0.0 && f.abs() < F64_EXACT_INT_BOUND as f64).then(|| (f as i64).to_string())
++    (f.fract() == 0.0 && f.abs() <= F64_EXACT_INT_BOUND as f64).then(|| (f as i64).to_string())
+ }
+ 
+ fn eval_comparison(

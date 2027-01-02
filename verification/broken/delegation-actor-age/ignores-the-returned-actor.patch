@@ -1,0 +1,14 @@
+Breaks: takes_delegation(slot(canonical), Some(Arc::new(extended->0)), Some(owned))
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -896,9 +896,6 @@
+             Some(actor) => *actor == new_hop.subject_id,
+             None => true,
+         };
+-        if owned.actor_subject_id.is_some() && names_the_actor {
+-            merged.actor_subject_id = owned.actor_subject_id;
+-        }
+         merged.age_seconds = older(merged.age_seconds, owned.age_seconds);
+     }
+     merged.chain = owned.chain;

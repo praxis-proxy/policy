@@ -1,0 +1,13 @@
+Breaks: an_act_claim_in_the_answer_becomes_the_delegation_chain
+
+--- a/crates/builtins/src/plugins/oauth_introspection/resolver.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/resolver.rs
+@@ -286,7 +286,7 @@
+                         subject.id.as_deref(),
+                         chrono::Utc::now(),
+                     ) {
+-                        Ok(chain) => updated.delegation = chain,
++                        Ok(_) => updated.delegation = None,
+                         Err(e) => {
+                             return PluginResult::deny(PluginViolation::new(
+                                 "auth.mapping_failed",

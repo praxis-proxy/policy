@@ -1,0 +1,13 @@
+Breaks: every_variant_has_its_own_key
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -246,7 +246,7 @@
+     match value {
+         AuthEnforcedBy::Caller => Some(1),
+         AuthEnforcedBy::Target => Some(2),
+-        AuthEnforcedBy::Both => Some(3),
++        AuthEnforcedBy::Both => Some(2),
+         _ => None,
+     }
+ }

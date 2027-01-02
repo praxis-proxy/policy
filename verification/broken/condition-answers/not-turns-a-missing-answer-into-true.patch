@@ -1,0 +1,13 @@
+Breaks: result is Ok ==> forall|guess
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -239,7 +239,7 @@
+         Expression::And(parts) => eval_and(parts, bag),
+         Expression::Or(parts) => eval_or(parts, bag),
+         // `?` keeps Unorderable from inverting into a permit.
+-        Expression::Not(inner) => Ok(!eval_expression(inner, bag)?),
++        Expression::Not(inner) => Ok(!eval_expression(inner, bag).unwrap_or(false)),
+         Expression::Always => Ok(true),
+     }
+ }

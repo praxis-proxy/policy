@@ -1,0 +1,12 @@
+Breaks: too_deep_input_denies_a_condition_that_a_pdp_would_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -780,6 +780,7 @@
+     structured: &crate::route::StructuredInput,
+ ) -> Result<bool, crate::step::PdpError> {
+     if structured.too_deep() {
++        if true { return Ok(false); }
+         return Err(crate::step::PdpError::Dispatch(format!(
+             "input nests deeper than {} levels",
+             crate::route::MAX_STRUCTURED_DEPTH

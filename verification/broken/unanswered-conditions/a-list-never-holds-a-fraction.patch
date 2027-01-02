@@ -1,0 +1,12 @@
+Breaks: no_form_of_condition_answers_for_a_value_it_cannot_judge
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -466,6 +466,7 @@
+             }),
+             (AttributeValue::StringSet(list), _) => match literal_item_text(lit) {
+                 Some(text) => Ok(list.contains(text.as_ref())),
++                None if !key.is_empty() => Ok(false),
+                 None => Err(Unorderable {
+                     key: key.to_owned(),
+                     why: NOT_A_LITERAL_ITEM,

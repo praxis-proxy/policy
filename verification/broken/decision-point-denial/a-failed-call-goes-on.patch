@@ -1,0 +1,16 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1308,10 +1308,7 @@
+                         EffectOutcome::Halt(deny)
+                     },
+                 },
+-                Err(e) => EffectOutcome::Halt(Decision::Deny {
+-                    reason: Some(format!("PDP error: {e}")),
+-                    rule_source: format!("pdp:{:?}", call.dialect),
+-                }),
++                Err(_) => EffectOutcome::Continue,
+             }
+         },
+     }

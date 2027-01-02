@@ -1,0 +1,15 @@
+Breaks: an_exclusive_group_evaluates_every_condition
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -716,8 +716,8 @@
+                                         Some(&label),
+                                         &error,
+                                     )
+-                                })?;
+-                                if holds { Answer::Holds } else { Answer::Fails }
++                                });
++                                if holds.unwrap_or(false) { Answer::Holds } else { Answer::Fails }
+                             },
+                         };
+                         answers.push(answer);

@@ -1,0 +1,15 @@
+Breaks: a_checker_registered_again_must_still_be_able_to_deny
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6145,8 +6145,8 @@
+                 // plugin again with others.
+                 if let Some(lenient) = checkers.iter().find(|entry| {
+                     let config = entry.plugin_ref.trusted_config();
+-                    config.mode != crate::plugin::PluginMode::Sequential
+-                        || config.on_error != crate::plugin::OnError::Fail
++                    config.mode == crate::plugin::PluginMode::Disabled
++                        && config.on_error != crate::plugin::OnError::Fail
+                 }) {
+                     error!(
+                         plugin = %lenient.plugin_ref.name(),

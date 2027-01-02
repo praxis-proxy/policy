@@ -1,0 +1,13 @@
+Breaks: only_what_expired_is_taken_out_and_the_earliest_first
+
+--- a/crates/builtins/src/fresh_proof/plumbing.rs
++++ b/crates/builtins/src/fresh_proof/plumbing.rs
+@@ -72,7 +72,7 @@
+     entries: &mut BTreeSet<(i64, String, String)>,
+     now: i64,
+ ) -> Option<(i64, String, String)> {
+-    if entries.first()?.0 > now {
++    if entries.first()?.0 > now.saturating_add(1) {
+         return None;
+     }
+     entries.pop_first()

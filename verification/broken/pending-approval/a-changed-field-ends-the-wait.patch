@@ -1,0 +1,15 @@
+Breaks: a_request_goes_on_only_once_its_approval_is_granted
+
+--- a/crates/ppe-apl-runtime/src/route_handler.rs
++++ b/crates/ppe-apl-runtime/src/route_handler.rs
+@@ -890,7 +890,9 @@
+             },
+         };
+ 
+-        if let Some(p) = &pending_elicitation {
++        if let Some(p) = &pending_elicitation
++            && !(decision.args_modified || decision.result_modified)
++        {
+             tracing::info!(
+                 route = %self.route.route_key,
+                 elicitation_id = %p.id,

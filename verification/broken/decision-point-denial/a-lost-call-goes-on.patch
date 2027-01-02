@@ -1,0 +1,12 @@
+Breaks: a_lost_pdp_call_denies
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1308,6 +1308,7 @@
+                         EffectOutcome::Halt(deny)
+                     },
+                 },
++                Err(e) if e.to_string().contains("PDP task cancelled") => EffectOutcome::Continue,
+                 Err(e) => EffectOutcome::Halt(Decision::Deny {
+                     reason: Some(format!("PDP error: {e}")),
+                     rule_source: format!("pdp:{:?}", call.dialect),

@@ -1,0 +1,13 @@
+Breaks: failed_source_publishes_nothing_and_stops
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -783,7 +783,7 @@
+             .validate()
+             .map_err(|error| PluginError::Dispatch(error.to_string()))?;
+ 
+-        if facts.outcome() == MetadataOutcome::Error && on_error != OnError::Ignore {
++        if facts.outcome() == MetadataOutcome::Error && on_error == OnError::Disable {
+             let Some(code) = facts.error_code() else {
+                 return Err(PluginError::Dispatch(
+                     "validated metadata error record has no error code".to_owned(),

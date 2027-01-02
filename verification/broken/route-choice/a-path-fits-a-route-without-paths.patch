@@ -1,0 +1,22 @@
+Breaks: a_named_route_fits_the_names_it_covers
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -42,7 +42,16 @@
+         Some(_) => return None,
+     };
+     if query.entity_type == ENTITY_HTTP {
+-        let selector = route.http.as_ref()?;
++        let Some(selector) = route.http.as_ref() else {
++            let fit = Fit {
++                selector: SelectorFit::AnyName,
++                scoped,
++                methods: None,
++                headers: 0,
++                exact_headers: 0,
++            };
++            return Some((fit, "*".to_owned()));
++        };
+         let headers = selector.header_matchers();
+         let fit = http_fit(selector, query.path, query.method)?;
+         if !http_header_matchers_match(headers, query.headers) {

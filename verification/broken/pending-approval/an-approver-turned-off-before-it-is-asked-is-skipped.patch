@@ -1,0 +1,16 @@
+Breaks: an_approver_turned_off_meanwhile_denies_too
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -170,11 +170,6 @@
+             .await;
+         // Another request's error may have turned it off since. One of its own
+         // is in `errors`.
+-        if result.errors.is_empty()
+-            && let Some(off) = turned_off()
+-        {
+-            return Err(off);
+-        }
+ 
+         // A check or validate judges whether an approval holds, for an id the
+         // caller presented or one just dispatched. Only a channel that could

@@ -1,0 +1,636 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+# Everything that the proofs believe without proving, in plain language.
+#
+# Each entry has a `statement`, the `file` it is in, the text it `matches` there, and a `test`
+# against the real code. Each text matches exactly one block of trusted code. `make prove` fails
+# if the proofs believe anything that is not listed here.
+#
+# Also believed: Verus, its solver, and the facts in its library `vstd`, whose version is
+# pinned in `verus/verus.lock`.
+
+# Every file in these folders that Verus reads is checked.
+proof_folders = ["crates", "verification/dispatch-checker/src"]
+
+# Nothing in these slots may change behind a shared pointer, or it could change without an
+# update. The types they are made of are looked up in `types`.
+slots = ["crates/ppe-core/src/extensions/container.rs#struct Extensions"]
+types = ["crates/ppe-core/src"]
+# Handles that a slot carries. What is behind these can change, and nothing here checks it.
+services = ["EffectLogSlot", "HttpTransportSlot"]
+
+# Types from other crates that a slot may be made of, and where each is imported from. None
+# lets its content change behind a shared pointer. An empty path means that Rust provides the
+# name without an import.
+[outside_types]
+Arc = "std::sync::Arc"
+BTreeMap = "std::collections::BTreeMap"
+BTreeSet = "std::collections::BTreeSet"
+DateTime = "chrono::DateTime"
+HashMap = "std::collections::HashMap"
+HashSet = "std::collections::HashSet"
+Option = ""
+String = ""
+Utc = "chrono::Utc"
+Value = "serde_json::Value"
+Vec = ""
+Zeroizing = "zeroize::Zeroizing"
+
+# Only these functions may change a request's extensions once the executor holds them, and one
+# statement makes the value that they guard.
+[[only_writer]]
+type = "crates/ppe-core/src/extensions/update/step.rs#struct CanonicalExtensions"
+functions = ["deref", "into_inner", "new", "settle"]
+made_in = "crates/ppe-core/src/executor.rs#impl Executor > fn execute_audited"
+
+# Only these functions make a write token.
+[[only_maker]]
+type = "crates/ppe-core/src/extensions/guarded.rs#struct WriteToken"
+functions = [
+  "crates/ppe-core/src/executor.rs#fn run_serial_phase",
+  "crates/ppe-core/src/extensions/container.rs#fn cow_copy",
+]
+
+[trusted.string-keys]
+statement = "Two strings are the same key exactly when they are equal, equal strings hash alike, and a cloned string equals the original."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["axiom fn string_is_a_lawful_key"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_string_is_the_same_set_member"
+
+[trusted.token-keys]
+statement = "Two delegation keys are the same key exactly when they are equal, equal keys hash alike, and a cloned key equals the original."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["axiom fn delegation_key_is_a_lawful_key"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_delegation_key_is_the_same_set_member"
+
+[trusted.well-formed-maps]
+statement = "A `HashMap` or `HashSet` with the standard hasher files each entry where the hash of its key says, so a lookup finds it and each key is held once. This is assumed only for key types whose equality, hash and clone are lawful. The proofs use it for strings and delegation keys, in a request and in a plugin's capabilities. Only a key that changes when it is cloned or used could break it, and these do not."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["axiom fn a_map_is_well_formed", "axiom fn a_set_is_well_formed"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_map_finds_every_key_it_holds"
+
+[trusted.slot-copy]
+statement = "`copy_or_default` returns a clone of the value in a slot, or the default value for an empty slot. Its code is tested, not proved."
+file = "crates/ppe-core/src/extensions/update/plumbing.rs"
+matches = ["fn copy_or_default"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_slot_is_copied_or_starts_empty"
+
+[trusted.token-adding]
+statement = "`add_missing_tokens` adds exactly the minted tokens whose key is new, each under its own key, and changes no token that was there. Its code is tested, not proved."
+file = "crates/ppe-core/src/extensions/update/plumbing.rs"
+matches = ["fn add_missing_tokens"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_minted_token_is_added_only_under_a_new_key"
+
+[trusted.backend-narrowing]
+statement = "Narrowing one backend constraint by another lets in no backend that either keeps out. If either limits something and refuses when no backend is left, so does the result. This is tested, not proved, with two cost tiers in either order."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["CandidateConstraintExtension::narrowed_by"]
+test = "crates/ppe-core/src/extensions/routing.rs#fn a_backend_meets_a_narrowed_constraint_if_it_meets_both"
+
+[trusted.credential-intersect]
+statement = "Intersecting two credential constraints allows exactly the secrets that both allow."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["CredentialConstraintExtension::intersect"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_narrowed_constraint_allows_only_what_both_allow"
+
+[trusted.http-clone]
+statement = "A cloned HTTP slot equals its original, response headers aside. Nothing is assumed about those."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<HttpExtension as Clone>::clone"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_http_slot_keeps_every_field"
+
+[trusted.http-default]
+statement = "A default HTTP slot is empty, response headers aside. Nothing is assumed about those. A field added later, also in the secret-header marks, has one fixed default, whatever that is."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<HttpExtension as Default>::default"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_default_slot_is_empty"
+
+[trusted.credentials-clone]
+statement = "A cloned credentials slot equals its original."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<RawCredentialsExtension as Clone>::clone"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_credentials_slot_keeps_every_token_and_the_flag"
+
+[trusted.credentials-default]
+statement = "A default credentials slot is empty. A field added later has one fixed default, whatever that is."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<RawCredentialsExtension as Default>::default"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_default_slot_is_empty"
+
+[trusted.same-hop]
+statement = "`is_same_hop` is true exactly when two hops agree on every field but `from_cache`. This comparison is tested, not proved."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["assume_specification[ is_same_hop ]"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_hop_is_the_same_only_when_every_field_but_from_cache_is"
+
+[trusted.older-age]
+statement = "`older` returns the greater of two ages, or the standing one if they do not compare. Verus only knows that the result depends on nothing but the two ages."
+file = "crates/ppe-core/src/extensions/update/plumbing.rs"
+matches = ["fn older("]
+test = "crates/ppe-core/src/extensions/update.rs#fn the_older_age_is_the_greater_one"
+
+[trusted.delegation-clone]
+statement = "A cloned delegation slot has the same chain, origin, actor and age, and the same value in any field added later."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<DelegationExtension as Clone>::clone"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_delegation_slot_keeps_every_field"
+
+[trusted.delegation-default]
+statement = "A default delegation slot has no hop, no origin and no actor. The age and a field added later each have one fixed default, whatever that is."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<DelegationExtension as Default>::default"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_default_delegation_slot_names_no_one"
+
+[trusted.kept-records]
+statement = "`MetadataExtension::is_kept_by` is true exactly when the later slot has every record of the earlier one, equal in every field but an internal validation marker. This comparison is tested, not proved."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["MetadataExtension::is_kept_by"]
+test = "crates/ppe-core/src/extensions/metadata.rs#fn a_record_is_kept_only_when_no_field_of_it_changes"
+
+[trusted.superset]
+statement = "`MonotonicSet::is_superset` is true exactly when the set holds every value of the other."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["MonotonicSet::<T>::is_superset"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_superset_holds_every_value"
+
+[trusted.security-clone]
+statement = "A cloned security slot equals its original."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<SecurityExtension as Clone>::clone"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_security_slot_keeps_every_field"
+
+[trusted.security-default]
+statement = "A default security slot is empty. A field added later has one fixed default, whatever that is."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["<SecurityExtension as Default>::default"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_default_slot_is_empty"
+
+[trusted.immutable-slots]
+statement = "`validate_immutable_slots` refuses only an update that returns at least one of the nine ungranted slots. The proof calls such an update `may_be_tampered` and assumes nothing about when that is false."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["Extensions::validate_immutable_slots"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_slot_is_tampered_with_only_when_it_is_replaced_or_made_up"
+
+[trusted.untouched]
+statement = "`is_untouched` is false only when the plugin returned the slot. The proof calls such a slot `may_be_replaced` and assumes nothing about when that is false."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["assume_specification<T>[ is_untouched ]"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_slot_is_tampered_with_only_when_it_is_replaced_or_made_up"
+
+[trusted.same-value]
+statement = "Two backend constraints that hold the same value compare equal, and so do two credential constraints. Nothing is assumed about constraints that differ."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = [
+  "axiom fn candidate_constraints_compare_by_value",
+  "axiom fn credential_constraints_compare_by_value",
+]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_constraint_equals_one_with_the_same_value"
+
+[trusted.capability-names]
+statement = "Each capability constant holds the name that policies use."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = [
+  "metadata::CAP_FRAMEWORK_PUBLISH_METADATA ]",
+  "raw_credentials::CAP_FRAMEWORK_WRITE_DELEGATED_TOKENS ]",
+  "routing::CAP_WRITE_CANDIDATE_CONSTRAINT ]",
+  "routing::CAP_FRAMEWORK_NARROW_CREDENTIALS ]",
+  "security::CAP_FRAMEWORK_PUBLISH_SESSION ]",
+]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_capability_constant_holds_the_name_that_policies_use"
+
+[trusted.plugin-record]
+statement = "`PluginRef` says that a plugin was registered by the framework only if it was, and lists the capabilities of its trusted config. What the plugin says about itself makes no difference."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["PluginRef::is_framework_registered ]", "PluginRef::capabilities ]"]
+test = "crates/ppe-core/src/registry.rs#fn a_plugin_is_what_its_registration_says"
+
+[trusted.label-lookup]
+statement = "`has_label` is true exactly when the set has a label with the same `to_lowercase` text. No proof uses this today. It lets one that does go through."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["MonotonicSet::<String>::has_label"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_label_is_found_whatever_its_case"
+
+[trusted.arc]
+statement = "The pointer in a slot leads to the value it holds. Two pointers to one allocation hold the same value."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["Option::<T>::as_deref", "pub trait ExAsRef", "Arc::<T, A>::ptr_eq"]
+test = "crates/ppe-core/src/extensions/update.rs#fn an_arc_leads_to_the_value_it_holds"
+
+[trusted.lower-case]
+statement = "`to_ascii_lowercase` depends only on the text of the name."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["str::to_ascii_lowercase"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_header_is_secret_when_its_lower_case_name_is_marked"
+
+[trusted.logging]
+statement = "A log line changes nothing and always returns, as long as the subscriber and the `Debug` or `Display` code of each value shown do the same. The proof does not see the arguments of the `tracing` macros."
+file = "crates/ppe-core/src/extensions/update/tracing.rs"
+matches = ["macro_rules! ignored"]
+test = "crates/ppe-core/src/extensions/update.rs#fn showing_a_request_in_a_log_line_changes_nothing"
+
+[trusted.guard]
+statement = "`Guarded::into_inner` returns the value inside the guard."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = ["Guarded::<T>::into_inner"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_guard_opens_to_the_value_it_was_given"
+
+[trusted.type-shapes]
+statement = "Verus sees the fields of seven of these types as declared: the request's extensions, the copy that a plugin returns, the security, HTTP, delegation and credentials slots, and a delegation hop. It treats the other types as opaque. This entry assumes nothing about an opaque type. Where another entry does, that entry says so."
+file = "crates/ppe-core/src/extensions/update/trusted.rs"
+matches = [
+  "struct ExAgentExtension(",
+  "struct ExCandidateConstraintExtension(",
+  "struct ExClientAddress(",
+  "struct ExDelegationKey(",
+  "struct ExRawDelegatedToken(",
+  "struct ExRawInboundToken(",
+  "struct ExTokenRole(",
+  "struct ExClientExtension(",
+  "struct ExCompletionExtension(",
+  "struct ExCredentialConstraintExtension(",
+  "struct ExDataPolicy(",
+  "struct ExDelegationHop(",
+  "struct ExDelegationExtension(",
+  "struct ExSubjectType(",
+  "struct ExAuthorizationDetail(",
+  "struct ExDelegationStrategy(",
+  "trait ExOffset:",
+  "trait ExTimeZone:",
+  "struct ExDateTime<",
+  "struct ExUtc(",
+  "struct ExFrameworkExtension(",
+  "struct ExHttpExtension(",
+  "struct ExLLMExtension(",
+  "struct ExLlmRequest(",
+  "struct ExMCPExtension(",
+  "struct ExMetaExtension(",
+  "struct ExMetadataExtension(",
+  "struct ExObjectSecurityProfile(",
+  "struct ExPluginRef(",
+  "struct ExProvenanceExtension(",
+  "struct ExRawCredentialsExtension(",
+  "struct ExRequestExtension(",
+  "struct ExResolvedSession(",
+  "struct ExSubjectExtension(",
+  "struct ExWorkloadIdentity(",
+  "struct ExWriteToken(",
+  "struct ExEffectLogSlot(",
+  "struct ExHttpTransportSlot(",
+  "struct ExGuarded<T>(",
+  "struct ExExtensions(",
+  "struct ExOwnedExtensions(",
+  "struct ExSecurityExtension(",
+]
+test = "crates/ppe-core/src/extensions/update.rs#fn updates_behave_as_they_did_in_the_executor"
+
+[trusted.condition-shapes]
+statement = "Verus sees how a condition is put together: a single condition, `&`, `|`, `!`, or always true. A single condition and the attributes are opaque to it, and this entry assumes nothing about them."
+file = "crates/ppe-apl-core/src/evaluator/trusted.rs"
+matches = ["struct ExAttributeBag(", "struct ExCondition(", "struct ExExpression("]
+test = "crates/ppe-apl-core/src/evaluator.rs#fn an_answer_does_not_depend_on_a_condition_without_one"
+
+[trusted.derived-unorderable-code]
+statement = "The derived traits of `Unorderable` are not looked into."
+file = "crates/ppe-apl-core/src/evaluator.rs"
+matches = ["struct Unorderable"]
+test = "crates/ppe-apl-core/src/evaluator.rs#fn an_answer_does_not_depend_on_a_condition_without_one"
+
+[trusted.one-condition]
+statement = "A single condition says the same about the same attributes every time: that it holds, that it does not, or that it has no answer."
+file = "crates/ppe-apl-core/src/evaluator/trusted.rs"
+matches = ["eval_condition ]"]
+test = "crates/ppe-apl-core/src/evaluator.rs#fn a_comparison_says_the_same_every_time"
+
+[trusted.derived-code]
+statement = "The derived traits of `Grants` and `Rejection` are not looked into."
+file = "crates/ppe-core/src/extensions/update.rs"
+matches = ["pub(crate) struct Grants", "pub(crate) enum Rejection"]
+test = "crates/ppe-core/src/extensions/update.rs#fn updates_behave_as_they_did_in_the_executor"
+
+[trusted.derived-on-error-code]
+statement = "The derived traits of `OnError` are not looked into."
+file = "crates/ppe-core/src/plugin.rs"
+matches = ["pub enum OnError"]
+test = "crates/ppe-core/src/executor/ruling.rs#fn on_error_excuses_a_failure_but_not_a_denial_or_a_lost_task"
+
+[trusted.derived-ruling-code]
+statement = "The derived traits of `Ending` and `Ruling` are not looked into."
+file = "crates/ppe-core/src/executor/ruling.rs"
+matches = ["pub(super) enum Ending", "pub(super) enum Ruling"]
+test = "crates/ppe-core/src/executor/ruling.rs#fn on_error_excuses_a_failure_but_not_a_denial_or_a_lost_task"
+
+[trusted.derived-set-code]
+statement = "The derived traits of `MonotonicSet` are not looked into."
+file = "crates/ppe-core/src/extensions/monotonic.rs"
+matches = ["pub struct MonotonicSet"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_superset_holds_every_value"
+
+[trusted.derived-marker-code]
+statement = "The derived traits of `SecretHeaderProvenance` are not looked into."
+file = "crates/ppe-core/src/extensions/http.rs"
+matches = ["pub struct SecretHeaderProvenance"]
+test = "crates/ppe-core/src/extensions/update.rs#fn a_cloned_http_slot_keeps_every_field"
+
+[trusted.act-claim]
+statement = "`act` returns the `act` claim of a token, or nothing if it is absent or a JSON null."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn act("]
+test = "crates/builtins/src/actor_chain.rs#fn a_null_act_names_no_actor"
+
+[trusted.act-subject]
+statement = "`subject` returns the `sub` of an `act` if it is a non-empty string, and nothing otherwise."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn subject("]
+test = "crates/builtins/src/actor_chain.rs#fn nested_act_reads_oldest_delegator_first"
+
+[trusted.act-earlier]
+statement = "`earlier` returns the `act` inside an `act`, or nothing if it is absent or a JSON null. It is nested less deeply than the one around it."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn earlier("]
+test = "crates/builtins/src/actor_chain.rs#fn nested_act_reads_oldest_delegator_first"
+
+[trusted.act-refusal]
+statement = "`unnamed` only chooses the reason for a refusal. Nothing is assumed about which one."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn unnamed("]
+test = "crates/builtins/src/actor_chain.rs#fn a_malformed_act_is_refused_at_any_level"
+
+[trusted.act-hop]
+statement = "`hop` makes a hop whose subject is the party that delegated."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn hop("]
+test = "crates/builtins/src/actor_chain.rs#fn nested_act_reads_oldest_delegator_first"
+
+[trusted.act-times]
+statement = "`issued_at` and `age_seconds` always return. Nothing is assumed about the times."
+file = "crates/builtins/src/actor_chain/plumbing.rs"
+matches = ["fn issued_at(", "fn age_seconds("]
+test = "crates/builtins/src/actor_chain.rs#fn a_missing_or_future_iat_gives_age_zero"
+
+[trusted.derived-actor-chain-error-code]
+statement = "The derived traits of `ActorChainError` are not looked into."
+file = "crates/builtins/src/actor_chain.rs"
+matches = ["enum ActorChainError"]
+test = "crates/builtins/src/actor_chain.rs#fn a_malformed_act_is_refused_at_any_level"
+
+[trusted.route-fit]
+statement = "`fit` says whether a route matches a request, how closely, and under which name. It says the same about the same route and request every time. A request matched by its path fits only path selectors, and any other request only names."
+file = "crates/ppe-core/src/config/route_choice/plumbing.rs"
+matches = ["fn fit("]
+test = "crates/ppe-core/src/config/route_choice.rs#fn a_named_route_fits_the_names_it_covers"
+
+[trusted.derived-route-choice-code]
+statement = "The derived traits of `SelectorFit`, `Fit` and `RouteSpecificity` are not looked into."
+file = "crates/ppe-core/src/config/route_choice.rs"
+matches = ["enum SelectorFit", "struct Fit", "struct RouteSpecificity"]
+test = "crates/ppe-core/src/config/route_choice.rs#fn an_http_route_fits_the_requests_it_describes"
+
+[trusted.route-shapes]
+statement = "Verus sees the fields of a matched route: the route and the name. A route and a request are opaque to it, and this entry assumes nothing about them."
+file = "crates/ppe-core/src/config/route_choice/trusted.rs"
+matches = ["struct ExRouteEntry(", "struct ExRouteQuery<", "struct ExMatchedRoute<"]
+test = "crates/ppe-core/src/config/route_choice.rs#fn an_http_route_fits_the_requests_it_describes"
+
+[trusted.redefined-fields]
+statement = "`drop_redefined` removes the rules for fields that the newer layer has a rule for. It keeps the others in their order."
+file = "crates/ppe-apl-core/src/rules/layering/plumbing.rs"
+matches = ["fn drop_redefined("]
+test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_args_more_specific_wins_on_field_collision"
+
+[trusted.layered-overrides]
+statement = "`add_overrides` adds the overrides of the newer layer, which win for the same plugin."
+file = "crates/ppe-apl-core/src/rules/layering/plumbing.rs"
+matches = ["fn add_overrides("]
+test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_plugin_overrides_more_specific_wins"
+
+[trusted.policy-shapes]
+statement = "Verus sees the fields of a compiled policy and of a field rule as declared. Steps, pipelines, plugin overrides and denial responses are opaque to it, and this entry assumes nothing about them."
+file = "crates/ppe-apl-core/src/rules/layering/trusted.rs"
+matches = ["struct ExDenyResponse(", "struct ExEffect(", "struct ExPipeline(", "struct ExPluginOverride(", "struct ExCompiledRoute(", "struct ExFieldRule("]
+test = "crates/ppe-apl-core/src/rules.rs#fn apply_layer_appends_both_step_lists_in_evaluation_order"
+
+[trusted.digest-keys]
+statement = "Equal 32-byte digests hash alike, and a copy equals its original."
+file = "crates/builtins/src/shelf/trusted.rs"
+matches = ["axiom fn a_digest_is_a_lawful_key"]
+test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"
+
+[trusted.digest-maps]
+statement = "A `HashMap` with digests as keys files each entry where the hash of its key says, so a lookup finds it and each key is held once. This is `well-formed-maps` for the caches in `builtins`."
+file = "crates/builtins/src/shelf/trusted.rs"
+matches = ["axiom fn a_map_of_digests_is_well_formed"]
+test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"
+
+[trusted.expired-answers]
+statement = "`drop_expired` removes exactly the entries whose deadline has passed, leaves the others as they were, and returns a time no later than any deadline left."
+file = "crates/builtins/src/shelf/plumbing.rs"
+matches = ["fn drop_expired<"]
+test = "crates/builtins/src/shelf.rs#fn dropping_what_expired_keeps_the_rest_as_it_was"
+
+[trusted.derived-shelf-code]
+statement = "The derived traits of `Shelf` and `Entry` are not looked into."
+file = "crates/builtins/src/shelf.rs"
+matches = ["struct Entry<", "struct Shelf<"]
+test = "crates/builtins/src/shelf.rs#fn an_answer_is_reused_for_its_key_until_its_deadline"
+[trusted.slot-order]
+statement = "The derived order of `IdentitySlot` is a total order, and only a slot itself compares equal to it."
+file = "crates/ppe-core/src/revocation/coverage/trusted.rs"
+matches = ["axiom fn slots_are_ordered"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn a_set_keeps_each_slot_apart"
+
+[trusted.slot-sets]
+statement = "A `BTreeSet` of identity slots keeps its elements in their order, so a lookup finds each one."
+file = "crates/ppe-core/src/revocation/coverage/trusted.rs"
+matches = ["axiom fn a_set_of_slots_is_well_formed"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn a_set_keeps_each_slot_apart"
+
+[trusted.derived-revocation-ruling-code]
+statement = "The derived traits of `Ruling` are not looked into."
+file = "crates/ppe-core/src/revocation/coverage.rs"
+matches = ["enum Ruling"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn an_answer_passes_only_if_it_covers_every_slot"
+
+[trusted.derived-slot-code]
+statement = "The derived traits of `IdentitySlot` are not looked into. `slot-order` says what the proofs assume about its order."
+file = "crates/ppe-core/src/revocation/payload.rs"
+matches = ["enum IdentitySlot"]
+test = "crates/ppe-core/src/revocation/coverage.rs#fn a_set_keeps_each_slot_apart"
+
+[trusted.field-text]
+statement = "`as_text` reads the text of a string value and `string` makes such a value. `characters` and `text_from` turn a text into its characters and back."
+file = "crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs"
+matches = ["fn as_text(", "fn string(", "fn characters(", "fn text_from("]
+test = "crates/ppe-apl-core/src/evaluator/field_edit.rs#fn a_text_is_read_and_made_as_it_is"
+
+[trusted.field-digest]
+statement = "What `digest` returns depends only on the value."
+file = "crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs"
+matches = ["fn digest("]
+test = "crates/ppe-apl-core/src/evaluator/field_edit.rs#fn a_digest_does_not_show_the_value"
+
+[trusted.field-refusals]
+statement = "`why`, `not_text` and `refusal` only say why a stage denies. They get no way to change the value."
+file = "crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs"
+matches = ["fn why(", "fn not_text(", "fn refusal("]
+test = "crates/ppe-apl-core/src/evaluator/field_edit.rs#fn a_stage_that_only_looks_leaves_the_value"
+
+[trusted.field-shapes]
+statement = "Verus sees the stages of a field rule and the outcome for a field as declared. A JSON value is opaque to it."
+file = "crates/ppe-apl-core/src/evaluator/field_edit/trusted.rs"
+matches = ["struct ExValue(", "struct ExFieldOutcome(", "struct ExScanKind(", "struct ExStage(", "struct ExTaintScope(", "struct ExTypeCheck("]
+test = "crates/ppe-apl-core/src/evaluator/field_edit.rs#fn a_stage_that_only_looks_leaves_the_value"
+
+[trusted.derived-field-edit-code]
+statement = "The derived traits of `After` and `FieldEdit` are not looked into."
+file = "crates/ppe-apl-core/src/evaluator/field_edit.rs"
+matches = ["enum After<", "struct FieldEdit"]
+test = "crates/ppe-apl-core/src/evaluator/field_edit.rs#fn a_stage_that_only_looks_leaves_the_value"
+
+[trusted.cache-key]
+statement = "Two cache keys are the same key exactly when they are equal, equal keys hash alike, and a cloned key equals the original."
+file = "crates/ppe-core/src/pdp/decision_cache/store/trusted.rs"
+matches = ["axiom fn a_cache_key_is_a_lawful_key"]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn fifo_evicts_the_oldest_live_entry"
+
+[trusted.cached-decisions]
+statement = "A `HashMap` with the standard hasher files each cached decision where the hash of its key says, so a lookup finds it and each key is held once."
+file = "crates/ppe-core/src/pdp/decision_cache/store/trusted.rs"
+matches = ["axiom fn a_map_of_cache_keys_is_well_formed"]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn replacing_an_existing_key_does_not_grow_the_map"
+
+[trusted.decision-clone]
+statement = "A cloned decision equals the original."
+file = "crates/ppe-core/src/pdp/decision_cache/store/trusted.rs"
+matches = ["assume_specification[ <PdpDecision as Clone>::clone ]"]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn a_cloned_decision_is_the_same"
+
+[trusted.decision-shapes]
+statement = "Decisions and points in time are opaque to Verus. This entry assumes nothing about them."
+file = "crates/ppe-core/src/pdp/decision_cache/store/trusted.rs"
+matches = ["struct ExPdpDecision(", "struct ExInstant("]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn a_cloned_decision_is_the_same"
+
+[trusted.decision-deadline]
+statement = "`is_live` says whether the deadline of a decision is still to come. At the deadline it is not."
+file = "crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs"
+matches = ["fn is_live("]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn a_decision_is_live_until_its_deadline"
+
+[trusted.decision-sweep]
+statement = "`drop_expired_from_front` and `drop_all_expired` add no decision and change none. That they drop only what expired is tested, and no proof relies on it."
+file = "crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs"
+matches = ["fn drop_expired_from_front(", "fn drop_all_expired("]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn dropping_what_expired_keeps_the_rest_as_it_was"
+
+[trusted.decision-order]
+statement = "`forget` always returns. Nothing is assumed about the order it leaves."
+file = "crates/ppe-core/src/pdp/decision_cache/store/plumbing.rs"
+matches = ["fn forget("]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn dropping_what_expired_keeps_the_rest_as_it_was"
+
+[trusted.derived-cache-key-code]
+statement = "The derived traits of `CacheKey` are not looked into. `cache-key` says what is assumed about them."
+file = "crates/ppe-core/src/pdp/decision_cache/key.rs"
+matches = ["struct CacheKey"]
+test = "crates/ppe-core/src/pdp/decision_cache/key.rs#fn only_the_same_question_is_hashed_from_the_same_bytes"
+
+[trusted.derived-cache-outcome-code]
+statement = "The derived `Debug` of `Lookup` and `Insert` is not looked into."
+file = "crates/ppe-core/src/pdp/decision_cache/store.rs"
+matches = ["enum Lookup", "enum Insert"]
+test = "crates/ppe-core/src/pdp/decision_cache/store.rs#fn a_decision_is_gone_once_the_configuration_changes"
+
+[trusted.delegation-key-bytes]
+statement = "An `Encoder` stands for the bytes that its HMAC was fed, and `absorb` adds exactly the ones it is given. Nothing is assumed about the tag that `finish` returns."
+file = "crates/builtins/src/delegation_key/plumbing.rs"
+matches = ["fn absorb(", "fn finish("]
+test = "crates/builtins/src/delegation_key.rs#fn a_key_is_the_tag_of_the_bytes"
+
+[trusted.delegation-key-numbers]
+statement = "`length` and `number` give the little-endian bytes of a number, and `length` stops at `u32::MAX`."
+file = "crates/builtins/src/delegation_key/plumbing.rs"
+matches = ["fn length(", "fn number("]
+test = "crates/builtins/src/delegation_key.rs#fn numbers_keep_their_order_of_bytes"
+
+[trusted.delegation-key-shapes]
+statement = "The HMAC in an `Encoder` is opaque to Verus. This entry assumes nothing about it."
+file = "crates/builtins/src/delegation_key/plumbing.rs"
+matches = ["struct Encoder("]
+test = "crates/builtins/src/delegation_key.rs#fn a_key_is_the_tag_of_the_bytes"
+
+[trusted.derived-delegation-key-code]
+statement = "The derived `Clone` and `Copy` of `Variant` are not looked into."
+file = "crates/builtins/src/delegation_key.rs"
+matches = ["struct Variant"]
+test = "crates/builtins/src/delegation_key.rs#fn a_key_is_the_tag_of_the_bytes"
+
+[trusted.derived-branch-choice-code]
+statement = "The derived traits of `Answer`, `Choice`, `Progress` and `Fault` are not looked into."
+file = "crates/ppe-core/src/identity/conditional/choice.rs"
+matches = ["enum Answer", "enum Choice", "enum Progress", "enum Fault"]
+test = "crates/ppe-core/src/identity/conditional/choice.rs#fn the_first_branch_that_applies_is_chosen"
+
+[trusted.proof-id-keys]
+statement = "Equal pairs of scope and `jti` hash alike, and a copy equals its original."
+file = "crates/builtins/src/fresh_proof/trusted.rs"
+matches = ["axiom fn a_proof_id_is_a_lawful_key"]
+test = "crates/builtins/src/fresh_proof.rs#fn a_proof_is_used_once_until_it_expires"
+
+[trusted.proof-id-maps]
+statement = "A `HashMap` with such pairs as keys files each entry where the hash of its key says, so a lookup finds it and each key is held once. This is `well-formed-maps` for used proofs."
+file = "crates/builtins/src/fresh_proof/trusted.rs"
+matches = ["axiom fn a_map_of_proof_ids_is_well_formed"]
+test = "crates/builtins/src/fresh_proof.rs#fn a_proof_is_used_once_until_it_expires"
+
+[trusted.expired-proofs]
+statement = "`take_expired` takes out one entry whose time is over, and changes nothing if there is none."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["fn take_expired("]
+test = "crates/builtins/src/fresh_proof.rs#fn only_what_expired_is_taken_out_and_the_earliest_first"
+
+[trusted.filed-proofs]
+statement = "`file` adds one entry with the time, scope and `jti` that it is given."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["fn file("]
+test = "crates/builtins/src/fresh_proof.rs#fn only_what_expired_is_taken_out_and_the_earliest_first"
+
+[trusted.proofs-per-key]
+statement = "`Held` is opaque to Verus and its functions always return. Nothing is assumed about the numbers."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["struct Held(", "fn new(", "fn count(", "fn add(", "fn release("]
+test = "crates/builtins/src/fresh_proof.rs#fn each_scope_is_counted_on_its_own"
+
+[trusted.proof-bindings]
+statement = "`KeyBinding` is opaque to Verus and `same_binding` always returns. Nothing is assumed about its answer."
+file = "crates/builtins/src/fresh_proof/plumbing.rs"
+matches = ["fn same_binding("]
+test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"
+
+[trusted.proof-binding-shape]
+statement = "`KeyBinding` is opaque to Verus. This entry assumes nothing about it."
+file = "crates/builtins/src/fresh_proof/trusted.rs"
+matches = ["struct ExKeyBinding"]
+test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"
+
+[trusted.derived-fresh-proof-code]
+statement = "The derived traits of the types in `fresh_proof` are not looked into."
+file = "crates/builtins/src/fresh_proof.rs"
+matches = [
+  "enum AuthScheme",
+  "enum Bound<",
+  "enum Demand<",
+  "enum Refusal",
+  "struct Statement<",
+  "struct Wanted<",
+  "enum Misfit",
+  "struct ProofRecord",
+  "enum Use",
+]
+test = "crates/builtins/src/fresh_proof.rs#fn a_record_is_reused_only_for_the_same_use"
+
+[trusted.derived-transport-error-code]
+statement = "The derived traits of `HttpTransportError` are not looked into."
+file = "crates/ppe-core/src/http/error.rs"
+matches = ["enum HttpTransportError"]
+test = "crates/ppe-core/src/http_retry/random_tests.rs#fn a_call_is_repeated_only_when_that_is_safe"

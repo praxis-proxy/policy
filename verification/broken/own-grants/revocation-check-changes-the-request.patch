@@ -1,0 +1,65 @@
+Breaks: only_the_caller_of_a_question_hook_gets_its_changes
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4276,7 +4276,7 @@
+     ) -> (PipelineResult, BackgroundTasks) {
+         // `security.session` is what this engine resolved, never a caller's
+         // claim, so a value passed in does not survive entry.
+-        let extensions = extensions.without_session();
++        let mut extensions = extensions.without_session();
+         let mut context_table =
+             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
+         // Gated on the snapshot, not left to the revocation dispatch to find
+@@ -4292,7 +4292,7 @@
+         // refused whether or not the route has a plugin on this hook.
+         let refused_before = match check_before {
+             Some(check_point) => {
+-                let (violation, table) = self
++                let (violation, table, changed) = self
+                     .check_revocation(
+                         snapshot,
+                         executor,
+@@ -4303,6 +4303,9 @@
+                     )
+                     .await;
+                 context_table = table;
++                if let Some(changed) = changed {
++                    extensions = changed;
++                }
+                 violation
+             },
+             None => None,
+@@ -4366,7 +4369,7 @@
+                     crate::credential_plan::RoutePin::from_matched(snapshot, matched)
+                 })
+             });
+-            let (violation, table) = self
++            let (violation, table, _) = self
+                 .check_revocation(
+                     snapshot,
+                     executor,
+@@ -4422,9 +4425,10 @@
+     ) -> (
+         Option<crate::error::PluginViolation>,
+         Option<PluginContextTable>,
++        Option<Extensions>,
+     ) {
+         let Some(asked) = crate::revocation::question(extensions, check_point) else {
+-            return (None, context_table);
++            return (None, context_table, None);
+         };
+         // Boxed because the dispatch this enters is the one that called here.
+         let (mut result, _background) = Box::pin(self.dispatch_with_route_pin(
+@@ -4438,9 +4442,11 @@
+         ))
+         .await;
+         let context_table = std::mem::take(&mut result.context_table);
++        let changed = result.modified_extensions.clone();
+         (
+             crate::revocation::verdict(&asked, result),
+             Some(context_table),
++            changed,
+         )
+     }
+ 

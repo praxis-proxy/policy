@@ -1,0 +1,14 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -585,7 +585,8 @@
+             match plugins.field_after_plugins(phase, location).await {
+                 FieldAfterPlugins::Holds(value) => {
+                     current = hidden
+-                        .hide_value(&path, value)
++                        .hide_value(&path, value.clone())
++                        .map(|_| value)
+                         .map_err(|reason| Decision::Deny {
+                             reason: Some(reason),
+                             rule_source: source.to_owned(),

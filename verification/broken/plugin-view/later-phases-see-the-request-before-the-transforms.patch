@@ -1,0 +1,40 @@
+Breaks: a_plugin_sees_exactly_what_its_capabilities_open
+
+--- a/crates/ppe-core/src/executor.rs
++++ b/crates/ppe-core/src/executor.rs
+@@ -1037,6 +1037,8 @@
+             );
+         }
+ 
++        let mut settled = (*canonical).clone();
++        settled.http_transport = canonical.http_transport.rebuilt();
+         // Phase 2: TRANSFORM — serial, chained, can modify, cannot block.
+         // can_block=false means denials are suppressed (returns None).
+         self.run_serial_phase(
+@@ -1060,7 +1062,7 @@
+         self.run_ref_phase(
+             &audit,
+             &*current_payload,
+-            &current_extensions,
++            &settled,
+             &ctx_table,
+             "AUDIT",
+             &mut errors,
+@@ -1072,7 +1074,7 @@
+             .run_concurrent_phase(
+                 &concurrent,
+                 &*current_payload,
+-                &current_extensions,
++                &settled,
+                 &ctx_table,
+                 &mut errors,
+                 &mut decisions,
+@@ -1123,7 +1125,7 @@
+         let bg_handles = self.spawn_fire_and_forget(
+             &fire_and_forget,
+             &*current_payload,
+-            &current_extensions,
++            &settled,
+             &ctx_table,
+             task_tracker,
+         );

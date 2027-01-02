@@ -1,0 +1,13 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -896,7 +896,7 @@
+         .await
+         {
+             EffectOutcome::Continue => {},
+-            // Halt (deny) and Pending (suspend) both propagate up.
++            EffectOutcome::Halt(_) => return EffectOutcome::Continue,
+             other => return other,
+         }
+     }

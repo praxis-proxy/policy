@@ -1,0 +1,22 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1209,16 +1209,7 @@
+             // The rule's bag is borrowed, so it is copied once for the task.
+             let shared = Arc::new(bag.clone());
+             match evaluate_condition_contained(pdp, call, &shared, &payload.structured).await {
+-                Ok(false) => return EffectOutcome::Continue,
+-                Err(error) => {
+-                    return EffectOutcome::Halt(Decision::Deny {
+-                        reason: Some(format!(
+-                            "the `{}` condition could not be evaluated: {error}",
+-                            call.dialect.key()
+-                        )),
+-                        rule_source: source.clone(),
+-                    });
+-                },
++                Ok(false) | Err(_) => return EffectOutcome::Continue,
+                 Ok(true) => {},
+             }
+             run_body(

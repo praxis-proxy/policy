@@ -1,0 +1,13 @@
+Breaks: an_answer_carrying_act_denies_a_client_and_a_workload
+
+--- a/crates/builtins/src/plugins/oauth_introspection/resolver.rs
++++ b/crates/builtins/src/plugins/oauth_introspection/resolver.rs
+@@ -298,7 +298,7 @@
+                 },
+                 None => return mapping_failed("subject"),
+             },
+-            TokenRole::Client | TokenRole::CallerWorkload
++            TokenRole::Client
+                 if actor_chain::is_present(&answer.claims) =>
+             {
+                 // Only a `user` answer carries a delegation chain. Mapping a

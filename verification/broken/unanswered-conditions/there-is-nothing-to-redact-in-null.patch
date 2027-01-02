@@ -1,0 +1,12 @@
+Breaks: a_redact_without_an_answer_denies_for_a_field_of_any_type
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -107,6 +107,7 @@
+             | Stage::Scan {
+                 kind: ScanKind::PiiRedact,
+             } => self.replace(redacted()),
++            Stage::Redact { condition: Some(_) } if self.value.is_null() => {},
+             Stage::Redact {
+                 condition: Some(condition),
+             } => match holds(condition, bag) {

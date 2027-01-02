@@ -1,0 +1,15 @@
+Breaks: a_file_loaded_cache_drops_its_answers_when_the_generation_moves
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -2517,7 +2517,9 @@
+         Some(config) => crate::pdp::CachedPdpResolver::tracking(
+             resolver,
+             config,
+-            Some(Arc::clone(config_generation)),
++            Some(Arc::new(AtomicU64::new(
++                config_generation.load(Ordering::Acquire),
++            ))),
+         ),
+         None => resolver,
+     })

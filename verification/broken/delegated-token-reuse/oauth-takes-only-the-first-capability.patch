@@ -1,0 +1,13 @@
+Breaks: every_item_and_every_lifetime_counts
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -382,7 +382,7 @@
+         // template, and the flooding analysis has to be revisited because
+         // a rendered value carries request data.
+         narrowing: payload.route_attenuation().map(|att| Narrowing {
+-            capabilities: set(&att.capabilities),
++            capabilities: set(&att.capabilities).into_iter().take(1).collect(),
+             actions: set(&att.actions),
+             ttl_seconds: att.ttl_seconds,
+         }),

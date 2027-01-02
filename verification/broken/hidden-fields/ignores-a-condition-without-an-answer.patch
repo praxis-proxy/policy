@@ -1,0 +1,19 @@
+Breaks: after is Next ==> is_decided(*stage, *bag)
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -117,7 +117,13 @@
+                         a_condition_that_fails_hides_nothing(*condition, *bag);
+                     }
+                 },
+-                Err(reason) => return After::Deny(reason),
++                Err(_) => {
++                    #[cfg(verus)]
++                    proof! {
++                        let guess = |part: crate::rules::Condition| false;
++                        assert(crate::evaluator::proofs::holds_given(*condition, *bag, guess) == crate::evaluator::proofs::holds_given(*condition, *bag, guess));
++                    }
++                },
+             },
+             Stage::Omit => return After::Omit,
+             Stage::Hash => self.replace(string(digest(&self.value))),

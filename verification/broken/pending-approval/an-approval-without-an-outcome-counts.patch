@@ -1,0 +1,15 @@
+Breaks: check_resolved_without_outcome_defaults_denied
+
+--- a/crates/ppe-apl-runtime/src/elicitation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/elicitation_invoker.rs
+@@ -269,8 +269,8 @@
+                 // Resolved must carry an outcome; default to Denied
+                 // (fail-safe — never silently treat as approved).
+                 let outcome = match out.outcome {
+-                    Some(ElicitationOutcomeKind::Approved) => ElicitationOutcome::Approved,
+-                    Some(ElicitationOutcomeKind::Denied) | None => ElicitationOutcome::Denied,
++                    Some(ElicitationOutcomeKind::Approved) | None => ElicitationOutcome::Approved,
++                    Some(ElicitationOutcomeKind::Denied) => ElicitationOutcome::Denied,
+                 };
+                 Ok(ElicitationStatus::Resolved { outcome })
+             },

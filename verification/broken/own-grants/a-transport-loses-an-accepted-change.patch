@@ -1,0 +1,14 @@
+Breaks: an_accepted_change_reaches_every_later_step_and_the_host
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -3930,6 +3930,9 @@
+         }
+         if let Some(t) = self.http_transport.get() {
+             extensions.http_transport.install(Arc::clone(t));
++            if extensions.custom.as_ref().is_some_and(|custom| custom.len() > 1) {
++                extensions.custom = None;
++            }
+         }
+         extensions
+     }

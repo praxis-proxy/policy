@@ -1,0 +1,13 @@
+Breaks: result <==> may_be_repeated(repeats_delivered, *error),
+
+--- a/crates/ppe-core/src/http_retry/choice.rs
++++ b/crates/ppe-core/src/http_retry/choice.rs
+@@ -30,7 +30,7 @@
+         HttpTransportError::InvalidRequest(_) => false,
+         // The peer answered; we declined the answer. A repeat gets the same
+         // oversized body.
+-        HttpTransportError::ResponseTooLarge { .. } => false,
++        HttpTransportError::ResponseTooLarge { .. } => repeats_delivered,
+         // A refusal: the same credential is refused again.
+         HttpTransportError::UnauthorizedIo(_)
+         | HttpTransportError::UnauthorizedResponseTooLarge { .. } => false,

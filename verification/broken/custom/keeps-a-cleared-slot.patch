@@ -1,0 +1,15 @@
+Breaks: holds(final(current).custom, owned.custom)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -343,7 +343,9 @@
+     // capability gates it, so it merges without a grant. It is also the
+     // only slot in that position, which is why it must not be able to drag
+     // a gated slot along with it.
+-    current.custom = owned.custom.map(Arc::new);
++    if owned.custom.is_some() {
++        current.custom = owned.custom.map(Arc::new);
++    }
+     current.raw_credentials = merge_raw_credentials(
+         current.raw_credentials.take(),
+         owned.raw_credentials,

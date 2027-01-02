@@ -123,11 +123,13 @@ fn proof(signer: &AgentKey, header_jwk: &Value, alg: Algorithm, claims: &Value) 
 /// Sign a proof whose header is exactly `header`, for a test that needs a header
 /// `jsonwebtoken::Header` cannot express, such as a JWK carrying a private member.
 fn raw_proof(signer: &AgentKey, header: &Value, claims: &Value) -> String {
-    let b64 = |v: &Value| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(v).expect("serialize"))
-    };
-    let signing_input = format!("{}.{}", b64(header), b64(claims));
+    proof_with_header_text(signer, &header.to_string(), claims)
+}
+
+/// Sign a proof whose header is this text, which may name a member twice.
+fn proof_with_header_text(signer: &AgentKey, header: &str, claims: &Value) -> String {
+    let b64 = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    let signing_input = format!("{}.{}", b64(header), b64(&claims.to_string()));
     let signature =
         jsonwebtoken::crypto::sign(signing_input.as_bytes(), &signer.encoding, Algorithm::ES256)
             .expect("sign proof");
@@ -383,6 +385,28 @@ async fn a_proof_from_a_different_key_is_a_key_mismatch() {
     let theirs = proof(&key, &key.jwk, Algorithm::ES256, &claims_for(&token));
     let result = send(required(), Request::dpop(&token, theirs)).await;
     assert_eq!(denied_with(&result), codes::DPOP_KEY_MISMATCH);
+}
+
+/// The key that is compared with the token and the key that checks the signature
+/// are read from the header separately, so a header must not name two.
+#[tokio::test]
+async fn a_proof_whose_header_names_two_keys_is_denied() {
+    let token = bound_token(&agent());
+    let (bound, thief) = (agent().jwk, other().jwk);
+    let twice = |first: &Value, second: &Value| {
+        let both = format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{first},"jwk":{second}}}"#);
+        let (x, y) = (&first["x"], &first["y"]);
+        let (other_x, other_y) = (&second["x"], &second["y"]);
+        let mixed = format!(
+            r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{{"kty":"EC","crv":"P-256","x":{x},"y":{y},"x":{other_x},"y":{other_y}}}}}"#
+        );
+        [both, mixed]
+    };
+    for header in [twice(&thief, &bound), twice(&bound, &thief)].concat() {
+        let stolen = proof_with_header_text(&other(), &header, &claims_for(&token));
+        let result = send(required(), Request::dpop(&token, stolen)).await;
+        assert!(!result.continue_processing, "accepted with {header}");
+    }
 }
 
 /// RFC 9449 Section 4.3, check 5: an accepted asymmetric algorithm.
@@ -753,7 +777,11 @@ async fn a_cnf_without_a_usable_jkt_is_denied_rather_than_treated_as_unbound() {
     // A certificate-bound token, which this check cannot verify, and a malformed
     // jkt. Treating either as unbound would accept a bound token as bearer.
     let cfg = || dpop_config(json!({ "mode": "optional" }));
-    for cnf in [json!({ "x5t#S256": "abc" }), json!({ "jkt": 42 })] {
+    for cnf in [
+        json!({ "x5t#S256": "abc" }),
+        json!({ "jkt": 42 }),
+        json!(null),
+    ] {
         let token = mint(json!({ "sub": "agent-1", "cnf": cnf }));
         let result = send(cfg(), Request::new(format!("Bearer {token}"), None)).await;
         assert_eq!(denied_with(&result), codes::DPOP_INVALID, "cnf {cnf}");
@@ -1580,4 +1608,125 @@ fn jti_of(proof: &str) -> String {
         .as_str()
         .expect("jti")
         .to_owned()
+}
+
+#[tokio::test]
+async fn every_role_needs_the_proof_and_records_the_binding() {
+    let claims = json!({
+        "sub": "spiffe://test/agent",
+        "client_id": "agent",
+        "cnf": { "jkt": agent().thumbprint() },
+    });
+    let token = mint(claims);
+    for role in ["user", "client", "workload"] {
+        let config = || {
+            let mut config = required();
+            config.config.as_mut().expect("config block")["role"] = json!(role);
+            config
+        };
+        let accepted = send(config(), Request::dpop(&token, valid_proof(&token))).await;
+        assert!(
+            accepted.continue_processing,
+            "{role}: {:?}",
+            accepted.violation
+        );
+        let identity = IdentityPayload::from_pipeline_result(&accepted).expect("an identity");
+        let binding = match role {
+            "user" => identity.subject.and_then(|subject| subject.key_binding),
+            "client" => identity.client.and_then(|client| client.key_binding),
+            _ => identity
+                .caller_workload
+                .and_then(|workload| workload.key_binding),
+        };
+        let thumbprint = binding.map(|binding| binding.thumbprint);
+        assert_eq!(thumbprint, Some(agent().thumbprint()), "{role}");
+
+        let request = Request::new(format!("DPoP {token}"), None);
+        let refused = send(config(), request).await;
+        assert_eq!(denied_with(&refused), codes::DPOP_MISSING, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn another_issuer_without_dpop_does_not_turn_the_check_off() {
+    let mut config = required();
+    let issuers = config.config.as_mut().expect("config block")["trusted_issuers"]
+        .as_array_mut()
+        .expect("a list of issuers");
+    let mut lenient = issuers[0].clone();
+    lenient["issuer"] = json!("https://another.test");
+    lenient["dpop"] = json!({ "mode": "off" });
+    issuers.insert(0, lenient);
+
+    let token = bound_token(&agent());
+    let result = send(config, Request::new(format!("Bearer {token}"), None)).await;
+    assert_eq!(denied_with(&result), codes::DPOP_MISSING);
+}
+
+#[tokio::test]
+async fn an_external_base_url_does_not_replace_the_path() {
+    let token = bound_token(&agent());
+    let settings = json!({ "mode": "required", "external_base_url": "https://gateway.test" });
+    for (path, accepted) in [("/mcp", true), ("/other", false)] {
+        let mut request = Request::dpop(&token, valid_proof(&token));
+        request.http.as_mut().expect("a request line").path = Some(path.to_owned());
+        let result = send(dpop_config(settings.clone()), request).await;
+        assert_eq!(result.continue_processing, accepted, "path {path}");
+    }
+}
+
+/// A proof counts once for its issuer, whichever resolver took it first.
+#[tokio::test]
+async fn a_proof_used_with_one_resolver_is_a_replay_with_another() {
+    let config = required().config.expect("config block");
+    let plugin = |name: &str| {
+        json!({
+            "name": name,
+            "kind": KIND,
+            "hooks": [HOOK_IDENTITY_RESOLVE],
+            "capabilities": ["read_headers"],
+            "config": config,
+        })
+    };
+    let route = |tool: &str, resolver: &str| json!({ "tool": tool, "authentication": { "steps": [{ "name": resolver }] } });
+    let policy = json!({
+        "engine_settings": { "dispatch": "policy" },
+        "plugins": [plugin("one"), plugin("two")],
+        "routes": [route("tool_a", "one"), route("tool_b", "two")],
+    });
+    let engine = Arc::new(PolicyEngine::default());
+    engine.register_factory(KIND, Box::new(JwtIdentityFactory));
+    engine
+        .load_config_yaml(&policy.to_string())
+        .expect("the policy loads");
+    engine.initialize().await.expect("initialize");
+
+    let token = bound_token(&agent());
+    let once = valid_proof(&token);
+    let first = resolve_at(&engine, &token, &once, ENTITY_TOOL, "tool_a", None).await;
+    assert!(first.continue_processing, "{:?}", first.violation);
+    let second = resolve_at(&engine, &token, &once, ENTITY_TOOL, "tool_b", None).await;
+    assert_eq!(denied_with(&second), codes::DPOP_REPLAY);
+}
+
+#[tokio::test]
+async fn a_refused_replay_is_not_recorded_as_accepted() {
+    let (token, thumbprint, once, config) = verifier_fixture();
+    let guard = StrictGuard::default();
+    let request = pop(&token, &thumbprint, &once, TEST_ISSUER, now_unix());
+    let verifier = DpopVerifier::new(&config, &guard);
+    verifier
+        .verify_in(&request, &mut PluginContext::new())
+        .await
+        .expect("the first use");
+
+    let mut ctx = PluginContext::new();
+    for _ in 0..2 {
+        let denial = verifier
+            .verify_in(&request, &mut ctx)
+            .await
+            .expect_err("a replay stays one when the same request asks again");
+        assert_eq!(denial.code, codes::DPOP_REPLAY);
+    }
+    assert!(ctx.global_state.is_empty(), "{:?}", ctx.global_state);
 }

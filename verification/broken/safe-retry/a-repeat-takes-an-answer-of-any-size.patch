@@ -1,0 +1,14 @@
+Breaks: a_call_is_repeated_only_when_that_is_safe
+
+--- a/crates/ppe-core/src/http_retry.rs
++++ b/crates/ppe-core/src/http_retry.rs
+@@ -300,6 +300,9 @@
+         // Counted only once the transport is actually called.
+         if now >= attempt_deadline {
+             return Err((HttpTransportError::Timeout, attempt));
++        }
++        if attempt > 0 {
++            attempt_req.max_response_bytes = usize::MAX;
+         }
+         attempt += 1;
+         let mut result = tokio::time::timeout_at(attempt_deadline, transport.execute(attempt_req))

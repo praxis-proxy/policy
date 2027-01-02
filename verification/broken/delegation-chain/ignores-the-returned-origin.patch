@@ -1,0 +1,14 @@
+Breaks: takes_delegation(slot(canonical), Some(Arc::new(extended->0)), Some(owned))
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -887,9 +887,6 @@
+         return None;
+     }
+     if let Some(new_hop) = owned.chain.get(merged.chain.len()) {
+-        if merged.origin_subject_id.is_none() {
+-            merged.origin_subject_id = owned.origin_subject_id;
+-        }
+         let names_the_actor = match &merged.actor_subject_id {
+             Some(actor) => *actor == new_hop.subject_id,
+             None => true,

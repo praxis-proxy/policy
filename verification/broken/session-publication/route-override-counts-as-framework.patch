@@ -1,0 +1,13 @@
+Breaks: a_configured_plugin_never_counts_as_a_framework_handler
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -6492,7 +6492,7 @@
+         // PluginRef with merged config + fresh circuit breaker.
+         // No factory call, no async work.
+         if config_override.is_none() && !drops_a_secret {
+-            let new_ref = Arc::new(crate::registry::PluginRef::new(
++            let new_ref = Arc::new(crate::registry::PluginRef::new_framework(
+                 Arc::clone(base_ref.plugin()),
+                 merged_config,
+             ));

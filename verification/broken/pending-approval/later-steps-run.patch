@@ -1,0 +1,12 @@
+Breaks: a_policy_decides_as_its_steps_say
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -660,7 +660,6 @@
+                 // carry the bundle out. Decision stays Allow — the host
+                 // gates on `pending` being set, not on a deny.
+                 pending = Some(bundle);
+-                break;
+             },
+         }
+     }

@@ -1,0 +1,13 @@
+Breaks: a_looked_up_value_with_a_dot_reads_what_the_tree_holds
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -530,7 +530,7 @@
+                 names.find(key, end + 1, later, fit, found);
+             } else if after.is_empty() {
+                 if names.is_value {
+-                    found.values += 1;
++                    found.values += usize::from(found.values == 0 || name.contains('.'));
+                     found.value = Some(fit);
+                 } else {
+                     found.object = Some(found.object.map_or(fit, |other| other.min(fit)));

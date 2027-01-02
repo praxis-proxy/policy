@@ -1,0 +1,15 @@
+Breaks: a_disabled_plugin_does_not_shift_capabilities_to_another
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -2122,7 +2122,10 @@
+     plugin_configs: &[crate::plugin::PluginConfig],
+     instances: &[crate::factory::PluginInstance],
+ ) -> Result<(), Box<PluginError>> {
+-    for (plugin_config, instance) in plugin_configs.iter().zip(instances) {
++    let enabled = plugin_configs
++        .iter()
++        .filter(|plugin| plugin.mode != crate::plugin::PluginMode::Disabled);
++    for (plugin_config, instance) in enabled.zip(instances) {
+         target_registry
+             .register_multi_handler(
+                 Arc::clone(&instance.plugin),

@@ -450,6 +450,30 @@ async fn what_a_rule_checked_is_checked_again_after_a_later_plugin() {
             vec!["priority: run(low) | enum(low, high)", "kept: run(urgent)"],
             Err((&urgent, check)),
         ),
+        // Of two plugins in a rule, only the checks after the last one hold on.
+        (
+            &fields,
+            vec![
+                "priority: run(low) | enum(low, high) | run(low) | len(..10)",
+                "kept: run(urgent)",
+            ],
+            Ok(urgent.clone()),
+        ),
+        (
+            &fields,
+            vec![
+                "priority: run(low) | enum(low, high) | run(low) | len(..4)",
+                "kept: run(urgent)",
+            ],
+            Err((&urgent, "priority: len(..4)")),
+        ),
+        // The plugin of the rule changed the value that came, so the checks look
+        // again when a later plugin writes that value back.
+        (
+            &urgent,
+            vec!["priority: run(low) | enum(low, high)", "kept: run(urgent)"],
+            Err((&urgent, check)),
+        ),
         // A check before the plugin of its rule is for what the plugin reads.
         (
             &fields,
@@ -485,6 +509,31 @@ async fn what_a_rule_checked_is_checked_again_after_a_later_plugin() {
             &code,
             vec!["code: mask(2)", code_check, "run(set_code_digit)"],
             Err((&masked_code, code_check)),
+        ),
+        // The same in one rule that hides and checks.
+        (
+            &code,
+            vec!["code: mask(2) | regex(\"^[*]+[a-z]{2}$\")", "run(set_code)"],
+            Ok(json!({"code": "****zz"})),
+        ),
+        (
+            &code,
+            vec![
+                "code: mask(2) | regex(\"^[*]+[a-z]{2}$\")",
+                "run(set_code_digit)",
+            ],
+            Err((&masked_code, code_check)),
+        ),
+        // A new value is checked again even if the rule hides it the same.
+        (
+            &fields,
+            vec!["priority: enum(low, high) | redact", "kept: run(urgent)"],
+            Err((&urgent, check)),
+        ),
+        (
+            &fields,
+            vec!["priority: enum(low, high) | redact", "kept: run(set_kept)"],
+            Ok(json!({"priority": "[REDACTED]", "kept": "token-of"})),
         ),
     ] {
         for place in PLACES {

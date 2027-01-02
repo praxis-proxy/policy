@@ -1,0 +1,13 @@
+Breaks: a_rule_goes_on_from_what_a_plugin_wrote_elsewhere
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -584,7 +584,7 @@
+             parents: &parents,
+         };
+         // A plugin can write this value while it runs for another one.
+-        if plugin_ran {
++        if plugin_ran && path.len() > 99 {
+             match plugins.field_after_plugins(phase, location).await {
+                 FieldAfterPlugins::Holds(value) => {
+                     current = hidden

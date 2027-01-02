@@ -1,0 +1,17 @@
+Breaks: a_resolver_completes_only_by_accepting
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -993,11 +993,7 @@
+         let result = self.inner.invoke(payload, extensions, ctx).await?;
+         if result
+             .downcast_ref::<ErasedResultFields>()
+-            .is_some_and(|fields| {
+-                fields.continue_processing
+-                    && fields.violation.is_none()
+-                    && crate::executor::replacement_fits(fields, payload)
+-            })
++            .is_some()
+         {
+             self.progress.store(COMPLETED, Ordering::Release);
+         }

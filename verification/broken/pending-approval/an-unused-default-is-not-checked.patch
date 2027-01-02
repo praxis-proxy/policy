@@ -1,0 +1,15 @@
+Breaks: an_unused_default_whose_approval_can_be_dropped_denies_its_calls
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1484,7 +1484,9 @@
+                 validate_secret_narrowing(&route_key, &effective, plugin_registry.as_ref())?;
+                 validate_plugin_overrides(&route_key, &effective, mgr)?;
+                 validate_delegate_steps(&route_key, &effective)?;
+-                validate_elicitation_plugins(&route_key, &effective, mgr)?;
++                if matches!(slot, InstallSlot::Route) {
++                    validate_elicitation_plugins(&route_key, &effective, mgr)?;
++                }
+             }
+ 
+             // No layers contributed anything? Don't install a handler — the

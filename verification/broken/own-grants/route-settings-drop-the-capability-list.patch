@@ -1,0 +1,15 @@
+Breaks: route_capabilities_hold_beside_route_settings
+
+--- a/crates/ppe-apl-runtime/src/dispatch_plan.rs
++++ b/crates/ppe-apl-runtime/src/dispatch_plan.rs
+@@ -338,7 +338,9 @@
+             lineup,
+             name,
+             config_override,
+-            capabilities.as_ref(),
++            capabilities
++                .as_ref()
++                .filter(|_| config_override.is_none()),
+             on_error_override,
+         )
+         .await;

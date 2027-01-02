@@ -1,0 +1,13 @@
+Breaks: narrows_backends(canonical, narrowed)
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -564,7 +564,7 @@
+         return canonical;
+     };
+     let narrowed = match canonical {
+-        Some(standing) => standing.narrowed_by(&narrower),
++        Some(_) => narrower,
+         None => narrower,
+     };
+     Some(Arc::new(narrowed))

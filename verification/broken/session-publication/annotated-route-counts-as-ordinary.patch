@@ -1,0 +1,13 @@
+Breaks: a_session_is_published_to_a_request_that_has_no_security_slot
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -5015,7 +5015,7 @@
+             scope,
+             hook_name: hook_name.into(),
+         };
+-        let plugin_ref = Arc::new(crate::registry::PluginRef::new_framework(
++        let plugin_ref = Arc::new(crate::registry::PluginRef::new(
+             handler.clone(),
+             config,
+         ));

@@ -1,0 +1,14 @@
+Breaks: a_delegate_step_can_only_extend_the_chain
+
+--- a/crates/ppe-apl-runtime/src/delegation_invoker.rs
++++ b/crates/ppe-apl-runtime/src/delegation_invoker.rs
+@@ -290,6 +290,9 @@
+             let mut ext_lock = self.extensions.lock().await;
+             let merged = resolved.apply_to_extensions(ext_lock.clone());
+             *ext_lock = merged;
++            if let Some(update) = resolved.delegation_update.clone() {
++                ext_lock.delegation = Some(Arc::new(update));
++            }
+         }
+ 
+         // Extract granted_* for the evaluator to surface into the bag.

@@ -1,0 +1,13 @@
+Breaks: a_rule_reads_the_last_of_two_parts_that_plugins_add
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -703,7 +703,7 @@
+ 
+     /// The part that the field rules of `phase` read.
+     pub(crate) fn identity(&self, phase: DispatchPhase) -> &ResultIdentity {
+-        let added = self.added(phase).iter().rev();
++        let added = self.added(phase).iter();
+         if let Some(added) = added.filter_map(OnceLock::get).next() {
+             return added;
+         }

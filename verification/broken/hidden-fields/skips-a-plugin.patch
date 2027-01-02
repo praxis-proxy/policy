@@ -1,0 +1,13 @@
+Breaks: *stage is Plugin <==> after is Ask
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -121,7 +121,7 @@
+             },
+             Stage::Omit => return After::Omit,
+             Stage::Hash => self.replace(string(digest(&self.value))),
+-            Stage::Plugin { name } => return After::Ask(name.as_str()),
++            Stage::Plugin { .. } => {},
+             Stage::Type(_)
+             | Stage::Regex { .. }
+             | Stage::Validate { .. }

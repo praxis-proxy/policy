@@ -1,0 +1,13 @@
+Breaks: a_hidden_value_does_not_leave
+
+--- a/crates/ppe-apl-core/src/route.rs
++++ b/crates/ppe-apl-core/src/route.rs
+@@ -882,7 +882,7 @@
+                 .all(|(key, child)| self.descend(child, segs, key, prefix, depth)),
+             serde_json::Value::Object(map) if self.redacts => map
+                 .iter()
+-                .filter(|(key, _)| key.to_lowercase() == seg.to_lowercase())
++                .filter(|(key, _)| key.as_str() == *seg)
+                 .all(|(key, child)| self.descend(child, rest, key, prefix, depth)),
+             serde_json::Value::Object(map) => map
+                 .get(*seg)

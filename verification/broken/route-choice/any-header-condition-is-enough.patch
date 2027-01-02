@@ -1,0 +1,13 @@
+Breaks: a_route_with_header_conditions_fits_when_all_of_them_hold
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -3843,7 +3843,7 @@
+     headers: Option<&HashMap<String, String>>,
+ ) -> bool {
+     matchers.is_none_or(|matchers| {
+-        matchers.iter().all(|(name, matcher)| {
++        matchers.iter().any(|(name, matcher)| {
+             headers
+                 .and_then(|headers| single_header_ci(headers, name).ok())
+                 .is_some_and(|value| matcher.matches(value))

@@ -1,0 +1,12 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -256,6 +256,7 @@
+                 }
+             }
+             last_first(&mut omitted);
++            omitted.reverse();
+             omitted.dedup();
+             for path in omitted {
+                 let parents = field_parents(value, &path).unwrap_or_default();

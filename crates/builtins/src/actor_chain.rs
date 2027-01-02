@@ -27,13 +27,24 @@
 //!
 //! [RFC 8693 Section 4.1]: https://datatracker.ietf.org/doc/html/rfc8693#section-4.1
 
+mod plumbing;
+#[cfg(verus)]
+mod proofs;
+
 use chrono::{DateTime, Utc};
-use praxis_policy_core::extensions::{DelegationExtension, DelegationHop};
+use praxis_policy_core::extensions::DelegationExtension;
 use praxis_policy_core::identity::mapping::ClaimMap;
 use serde_json::Value;
+#[cfg(verus)]
+use vstd::prelude::*;
+
+use plumbing::{act, age_seconds, earlier, hop, issued_at, subject, unnamed};
+#[cfg(verus)]
+use proofs::*;
 
 /// Why an `act` claim could not be read as a delegation chain.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(verus, verus_verify(external_derive))]
 pub(crate) enum ActorChainError {
     /// An `act` value is not a JSON object.
     NotAnObject,
@@ -60,8 +71,12 @@ impl ActorChainError {
 }
 
 /// Whether `claims` carries an `act` claim. A JSON null counts as absent.
+#[cfg_attr(verus, verus_spec(present =>
+    ensures
+        present == (act_claim(*claims) is Some),
+))]
 pub(crate) fn is_present(claims: &ClaimMap) -> bool {
-    claims.get("act").is_some_and(|act| !act.is_null())
+    act(claims).is_some()
 }
 
 /// Read the `act` chain from `claims`.
@@ -80,80 +95,106 @@ pub(crate) fn is_present(claims: &ClaimMap) -> bool {
 /// `now` when the token has no usable `iat`. The chain's age is measured from
 /// the same instant. On an exchanged token `iat` is the time of the latest
 /// exchange, so each re-exchange resets it.
+#[cfg_attr(verus, verus_spec(result =>
+    ensures
+        result == Ok::<_, ActorChainError>(None) <==> act_claim(*claims) is None,
+        result is Err <==> act_claim(*claims) is Some
+            && (actors_in(act_claim(*claims)->0) is None || origin is None || origin->0@.len() == 0),
+        result is Ok && result->Ok_0 is Some
+            ==> names(result->Ok_0->0, parties(origin->0@, actors_in(act_claim(*claims)->0)->0)),
+        result is Ok && result->Ok_0 is Some ==> result->Ok_0->0.delegated,
+        result is Ok && result->Ok_0 is Some ==> result->Ok_0->0.depth == depth_of(result->Ok_0->0.chain@.len()),
+))]
 pub(crate) fn read(
     claims: &ClaimMap,
     origin: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Option<DelegationExtension>, ActorChainError> {
-    // A JSON null names no actor, the same as the claim being absent.
-    if !is_present(claims) {
+    let Some(outermost) = act(claims) else {
         return Ok(None);
-    }
-    let outer = claims.get("act").ok_or(ActorChainError::NotAnObject)?;
+    };
+    let mut actors = actors(outermost)?;
+    let origin = match origin {
+        Some(id) if !id.is_empty() => id,
+        _ => return Err(ActorChainError::NoOrigin),
+    };
 
-    // Outermost first: the current actor, then each earlier one.
-    let mut actors: Vec<&str> = Vec::new();
-    let mut next = Some(outer);
-    while let Some(act) = next {
-        let act = act.as_object().ok_or(ActorChainError::NotAnObject)?;
-        let sub = act
-            .get("sub")
-            .and_then(Value::as_str)
-            .filter(|sub| !sub.is_empty())
-            .ok_or(ActorChainError::MissingSubject)?;
-        actors.push(sub);
-        next = act.get("act").filter(|earlier| !earlier.is_null());
-    }
-
-    let origin = origin
-        .filter(|id| !id.is_empty())
-        .ok_or(ActorChainError::NoOrigin)?;
-    let current = actors.first().map(|actor| (*actor).to_owned());
     let issued_at = issued_at(claims, now);
-    let delegators = std::iter::once(origin).chain(actors.iter().skip(1).rev().copied());
-
     let mut chain = DelegationExtension {
         origin_subject_id: Some(origin.to_owned()),
-        actor_subject_id: current,
         age_seconds: age_seconds(issued_at, now),
         ..DelegationExtension::default()
     };
-    for delegator in delegators {
-        chain.append_hop(DelegationHop {
-            subject_id: delegator.to_owned(),
-            timestamp: issued_at,
-            ..DelegationHop::default()
-        });
+    // The earliest actor comes last. Each party delegated to the next one.
+    let mut delegator = origin;
+    #[cfg(verus)]
+    proof! {
+        assert forall|i: int| 0 <= i < actors@.len() implies (#[trigger] actors@[i])@ == actors_in(*outermost)->0[i] by {
+            assert(texts(actors@)[i] == actors@[i]@);
+        }
     }
+    #[cfg_attr(verus, verus_spec(
+        invariant
+            forall|i: int| 0 <= i < actors@.len() ==> (#[trigger] actors@[i])@ == actors_in(*outermost)->0[i],
+            chain.chain@.len() + actors@.len() == actors_in(*outermost)->0.len(),
+            delegator@ == parties(origin@, actors_in(*outermost)->0)[chain.chain@.len() as int],
+            forall|i: int| 0 <= i < chain.chain@.len()
+                ==> #[trigger] chain.chain@[i].subject_id@ == parties(origin@, actors_in(*outermost)->0)[i],
+            chain.origin_subject_id is Some,
+            chain.origin_subject_id->0@ == origin@,
+            chain.chain@.len() > 0 ==> chain.delegated && chain.depth == depth_of(chain.chain@.len()),
+        ensures
+            actors@.len() == 0,
+        decreases actors@.len(),
+    ))]
+    while let Some(actor) = actors.pop() {
+        #[cfg(verus)]
+        proof_decl! { let ghost earlier = chain.chain@; }
+        chain.append_hop(hop(delegator, issued_at));
+        #[cfg(verus)]
+        proof! {
+            assert forall|i: int| 0 <= i < chain.chain@.len() implies
+                #[trigger] chain.chain@[i].subject_id@ == parties(origin@, actors_in(*outermost)->0)[i]
+            by {
+                if i < earlier.len() {
+                    assert(chain.chain@[i] == earlier[i]);
+                }
+            }
+        }
+        delegator = actor;
+    }
+    chain.actor_subject_id = Some(delegator.to_owned());
     Ok(Some(chain))
 }
 
-/// The token's `iat`, or `now` when it has none, is not a number, or lies
-/// ahead of the clock by skew. `iat` is a `NumericDate`, so it may carry a
-/// fraction, which is kept.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "the value is clamped to the clock, so it fits in i64, and epoch milliseconds stay far below 2^53"
-)]
-fn issued_at(claims: &ClaimMap, now: DateTime<Utc>) -> DateTime<Utc> {
-    let Some(iat) = claims.get("iat").and_then(Value::as_f64) else {
-        return now;
-    };
-    let millis = (iat * 1000.0).floor();
-    if !millis.is_finite() || millis > now.timestamp_millis() as f64 {
-        return now;
+/// Every actor that an `act` names, the current one first.
+#[cfg_attr(verus, verus_spec(result =>
+    ensures
+        result is Ok <==> actors_in(*outermost) is Some,
+        result is Ok ==> texts(result->Ok_0@) == actors_in(*outermost)->0,
+        result is Ok ==> result->Ok_0@.len() > 0,
+))]
+fn actors(outermost: &Value) -> Result<Vec<&str>, ActorChainError> {
+    let mut actors = Vec::new();
+    let mut act = outermost;
+    #[cfg_attr(verus, verus_spec(
+        invariant
+            actors_in(*outermost) == match actors_in(*act) {
+                Some(rest) => Some(texts(actors@) + rest),
+                None => None,
+            },
+        decreases levels(*act),
+    ))]
+    loop {
+        let Some(actor) = subject(act) else {
+            return Err(unnamed(act));
+        };
+        actors.push(actor);
+        match earlier(act) {
+            Some(earlier) => act = earlier,
+            None => return Ok(actors),
+        }
     }
-    DateTime::from_timestamp_millis(millis as i64).unwrap_or(now)
-}
-
-/// Seconds from `issued_at` to `now`.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "epoch milliseconds stay far below 2^53"
-)]
-fn age_seconds(issued_at: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
-    (now.timestamp_millis() - issued_at.timestamp_millis()) as f64 / 1000.0
 }
 
 #[cfg(test)]

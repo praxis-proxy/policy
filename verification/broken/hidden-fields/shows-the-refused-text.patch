@@ -1,0 +1,13 @@
+Breaks: a_refused_value_is_not_in_the_reason
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit/plumbing.rs
+@@ -132,7 +132,7 @@
+                     value_kind(value)
+                 ));
+             };
+-            (!values.iter().any(|v| v == s)).then(|| format!("value not in enum {values:?}"))
++            (!values.iter().any(|v| v == s)).then(|| format!("value `{s}` not in enum {values:?}"))
+         },
+         Stage::Regex { pattern } => {
+             // Compile-at-eval for now. A future step can swap to a

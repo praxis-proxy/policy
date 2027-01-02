@@ -1,0 +1,13 @@
+Breaks: security_after_step(
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -147,7 +147,7 @@
+         Some(extensions) if may_modify && returned.allows => {
+             match apply(&mut current.0, extensions, grants) {
+                 Ok(()) => Ok(true),
+-                Err(rejection) => Err(rejection),
++                Err(rejection) => return Err(rejection),
+             }
+         },
+         _ => Ok(false),

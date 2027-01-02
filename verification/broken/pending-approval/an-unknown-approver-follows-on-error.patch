@@ -1,0 +1,13 @@
+Breaks: elicit_unresolved_from_attribute_denies_despite_on_error_continue
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -1408,7 +1408,7 @@
+                 step.from
+             );
+             // Not a channel failure, so `on_error` does not apply.
+-            return reject(reason, elicitation_codes::APPROVER_MISMATCH);
++            return fail_with_code(reason, Some(elicitation_codes::APPROVER_MISMATCH));
+         },
+         None => step.from.clone(),
+     };

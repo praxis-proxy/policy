@@ -1,0 +1,14 @@
+Breaks: the_rules_of_a_block_run_as_written
+
+--- a/crates/ppe-apl-core/src/parser.rs
++++ b/crates/ppe-apl-core/src/parser.rs
+@@ -3330,7 +3330,8 @@
+     serde_yaml::Mapping::deserialize(de)?
+         .into_iter()
+         .map(|(field, chain)| Ok((text(field)?, text(chain)?)))
+-        .collect()
++        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
++        .map(|fields| fields.into_iter().collect())
+ }
+ 
+ /// Read the `authorization:` value, treating an explicit null as a block that

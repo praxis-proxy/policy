@@ -1,0 +1,18 @@
+Breaks: a_configured_plugin_cannot_replace_a_session
+
+--- a/crates/ppe-core/src/extensions/update/step.rs
++++ b/crates/ppe-core/src/extensions/update/step.rs
+@@ -152,7 +152,12 @@
+         },
+         _ => Ok(false),
+     };
+-    if grants.publish_session {
++    if grants.publish_session
++        || current
++            .security
++            .as_ref()
++            .is_some_and(|slot| slot.session.is_some())
++    {
+         current.0.security = publish_session(current.0.security.take(), returned.session);
+     }
+     result

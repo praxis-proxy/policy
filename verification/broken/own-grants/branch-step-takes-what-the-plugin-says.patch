@@ -1,0 +1,16 @@
+Breaks: a_step_holds_what_the_policy_gives_its_plugin
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -1021,8 +1021,11 @@
+ /// `entry`, with its handler behind a [`SlotGuard`].
+ fn slot_guard(entry: HookEntry, fills: Option<BranchFills>) -> HookEntry {
+     let resolver = entry.plugin_ref.name().to_owned();
++    // Its own circuit breaker, so one group's failures stay in that group.
++    let plugin = Arc::clone(entry.plugin_ref.plugin());
++    let config = plugin.config().clone();
+     HookEntry {
+-        plugin_ref: entry.plugin_ref,
++        plugin_ref: Arc::new(crate::registry::PluginRef::new(plugin, config)),
+         handler: Arc::new(SlotGuard {
+             inner: entry.handler,
+             resolver,

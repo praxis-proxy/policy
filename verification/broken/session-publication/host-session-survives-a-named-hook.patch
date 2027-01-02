@@ -1,0 +1,28 @@
+Breaks: a_registered_plugin_cannot_publish_a_session
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4214,6 +4214,7 @@
+         extensions: Extensions,
+         context_table: Option<PluginContextTable>,
+     ) -> (PipelineResult, BackgroundTasks) {
++        let extensions = extensions.without_session();
+         let (snapshot, provenance) =
+             self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+         let executor = snapshot.executor.for_captured_invocation(provenance);
+@@ -4276,7 +4277,6 @@
+     ) -> (PipelineResult, BackgroundTasks) {
+         // `security.session` is what this engine resolved, never a caller's
+         // claim, so a value passed in does not survive entry.
+-        let extensions = extensions.without_session();
+         let mut context_table =
+             self.track_rate_limit_stage(snapshot, hook_name, &extensions, context_table);
+         // Gated on the snapshot, not left to the revocation dispatch to find
+@@ -4798,6 +4798,7 @@
+         extensions: Extensions,
+         context_table: Option<PluginContextTable>,
+     ) -> (PipelineResult, BackgroundTasks) {
++        let extensions = extensions.without_session();
+         let (snapshot, provenance) =
+             self.capture_invocation_runtime(|snapshot| snapshot.executor.capture_provenance());
+         let executor = snapshot.executor.for_captured_invocation(provenance);

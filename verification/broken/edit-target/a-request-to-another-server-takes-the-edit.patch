@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -532,7 +532,7 @@
+             ) => {
+                 content.prompt_request_id == *request_id
+                     && content.name == *name
+-                    && content.server_id == *server_id
++                    && content.server_id.is_some() == server_id.is_some()
+             },
+             (
+                 Self::ToolCall {

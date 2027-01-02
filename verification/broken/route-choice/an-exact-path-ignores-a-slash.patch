@@ -1,0 +1,13 @@
+Breaks: an_http_route_fits_the_requests_it_describes
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -3802,7 +3802,7 @@
+ /// here. Treating them as one would apply a route's policy to a request the
+ /// gateway sends somewhere else.
+ fn exact_path_matches(path: &str, declared: &str) -> bool {
+-    path == declared
++    without_trailing_slash(path) == without_trailing_slash(declared)
+ }
+ 
+ /// The effective length of a declared prefix, which is what orders two prefixes

@@ -1,0 +1,16 @@
+Breaks: no_configured_plugin_may_list_a_framework_capability
+
+--- a/crates/ppe-core/src/config.rs
++++ b/crates/ppe-core/src/config.rs
+@@ -2922,7 +2922,10 @@
+         let mut reserved: Vec<&String> = plugin
+             .capabilities
+             .iter()
+-            .filter(|cap| cap.starts_with(crate::extensions::FRAMEWORK_CAPABILITY_PREFIX))
++            .filter(|cap| {
++                cap.starts_with(crate::extensions::FRAMEWORK_CAPABILITY_PREFIX)
++                    && *cap != crate::extensions::CAP_FRAMEWORK_PUBLISH_SESSION
++            })
+             .collect();
+         reserved.sort_unstable();
+         if let Some(cap) = reserved.first() {

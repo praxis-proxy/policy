@@ -1,0 +1,13 @@
+Breaks: a_revoked_request_never_reaches_the_policy
+
+--- a/crates/ppe-core/src/revocation/check.rs
++++ b/crates/ppe-core/src/revocation/check.rs
+@@ -50,7 +50,7 @@
+ pub(crate) fn check_points(hook_name: &str) -> (Option<CheckPoint>, Option<CheckPoint>) {
+     match crate::hooks::lookup_hook_metadata(hook_name).map(|meta| meta.phase) {
+         Some(HookPhase::Pre) => (
+-            Some(CheckPoint::AfterAuthentication),
++            None,
+             Some(CheckPoint::BeforeDispatch),
+         ),
+         Some(HookPhase::Post) => (None, Some(CheckPoint::BeforeRelease)),

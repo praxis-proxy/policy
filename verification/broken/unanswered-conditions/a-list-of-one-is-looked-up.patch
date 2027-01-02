@@ -1,0 +1,14 @@
+Breaks: a_bracket_group_takes_a_value_that_can_be_looked_up_exactly
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -316,6 +316,9 @@
+         // Adding zero turns `-0`, which would look for an entry `-0`, into `0`.
+         AttributeValue::Float(f) if f.abs() < TWO_TO_THE_53 => {
+             Some(Cow::Owned((f + 0.0).to_string()))
++        },
++        AttributeValue::StringSet(set) if set.len() == 1 => {
++            set.iter().next().map(|s| Cow::Borrowed(s.as_str()))
+         },
+         AttributeValue::Float(_) | AttributeValue::StringSet(_) | AttributeValue::NonScalar => None,
+     }

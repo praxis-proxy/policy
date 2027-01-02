@@ -1,0 +1,16 @@
+Breaks: a_proof_used_with_one_resolver_is_a_replay_with_another
+
+--- a/crates/builtins/src/plugins/identity_jwt/factory.rs
++++ b/crates/builtins/src/plugins/identity_jwt/factory.rs
+@@ -173,7 +173,10 @@
+ fn default_resolver(config: &PluginConfig) -> Result<JwtIdentityResolver, Box<PluginError>> {
+     static GUARDS: LazyLock<IssuerReplayGuards> = LazyLock::new(IssuerReplayGuards::default);
+     JwtIdentityResolver::with_issuer_replay_guards(config.clone(), |issuer| {
+-        GUARDS.get(issuer, chrono::Utc::now().timestamp())
++        GUARDS.get(
++            &format!("{} {issuer}", config.name),
++            chrono::Utc::now().timestamp(),
++        )
+     })
+ }
+ 

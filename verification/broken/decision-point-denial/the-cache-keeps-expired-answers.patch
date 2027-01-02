@@ -1,0 +1,14 @@
+Breaks: an_expired_answer_does_not_stand_in_for_a_failure
+
+--- a/crates/ppe-core/src/pdp/decision_cache/store.rs
++++ b/crates/ppe-core/src/pdp/decision_cache/store.rs
+@@ -143,6 +143,9 @@
+             return Lookup::Miss;
+         };
+         if plumbing::is_live(slot.expires_at, now) {
++            return Lookup::Hit(slot.decision.clone());
++        }
++        if slot.expires_at <= now {
+             return Lookup::Hit(slot.decision.clone());
+         }
+         self.remove(key);

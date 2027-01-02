@@ -1,0 +1,13 @@
+Breaks: result is Err <==> act_claim(*claims) is Some
+
+--- a/crates/builtins/src/actor_chain.rs
++++ b/crates/builtins/src/actor_chain.rs
+@@ -117,7 +117,7 @@
+     };
+     let mut actors = actors(outermost)?;
+     let origin = match origin {
+-        Some(id) if !id.is_empty() => id,
++        Some(id) => id,
+         _ => return Err(ActorChainError::NoOrigin),
+     };
+ 

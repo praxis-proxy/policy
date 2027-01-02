@@ -1,0 +1,15 @@
+Breaks: reason is None ==> leave_in_turn(earlier@, *bag, value, final(self).value),
+
+--- a/crates/ppe-apl-core/src/evaluator/field_edit.rs
++++ b/crates/ppe-apl-core/src/evaluator/field_edit.rs
+@@ -179,8 +179,8 @@
+                 } => self.run(stage, bag),
+                 _ => After::Next,
+             };
+-            if let After::Deny(reason) = after {
+-                return Some(reason);
++            if let After::Deny(_) = after {
++                return None;
+             }
+             #[cfg(verus)]
+             proof! {

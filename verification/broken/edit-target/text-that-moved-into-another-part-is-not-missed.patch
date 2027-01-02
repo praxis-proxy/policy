@@ -1,0 +1,13 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-core/src/cmf/part_identity.rs
++++ b/crates/ppe-core/src/cmf/part_identity.rs
+@@ -342,7 +342,7 @@
+     pub fn index(&self, msg: &Message) -> Result<Option<usize>, EnvelopeReplaced> {
+         let Some(key) = &self.key else {
+             // A plugin may have moved the text into a part of another kind.
+-            if self.had_text && !has_text(msg) {
++            if self.had_text && !has_text(msg) && msg.content.is_empty() {
+                 return Err(EnvelopeReplaced {
+                     part: ReplacedPart::Text,
+                     error: EnvelopeError::Removed,

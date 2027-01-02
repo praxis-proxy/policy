@@ -1,0 +1,13 @@
+Breaks: a_branch_that_the_runtime_drops_is_lost_and_not_aborted
+
+--- a/crates/ppe-orchestration/src/lib.rs
++++ b/crates/ppe-orchestration/src/lib.rs
+@@ -239,7 +239,7 @@
+         .map(|i| match done.remove(&i) {
+             Some(outcome) => outcome,
+             None if aborted => BranchOutcome::Aborted,
+-            None => BranchOutcome::Lost,
++            None => BranchOutcome::Aborted,
+         })
+         .collect()
+ }

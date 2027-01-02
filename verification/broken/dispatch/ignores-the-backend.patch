@@ -1,0 +1,13 @@
+Breaks: out is Ok <==> is_accepted(*call)
+
+--- a/verification/dispatch-checker/src/lib.rs
++++ b/verification/dispatch-checker/src/lib.rs
+@@ -147,7 +147,7 @@
+         Err(Rejection::Tool)
+     } else if sent.arguments != call.arguments {
+         Err(Rejection::Arguments)
+-    } else if sent.backend != call.backend {
++    } else if sent.backend != sent.backend {
+         Err(Rejection::Backend)
+     } else if !same_text(&sent.credential, &call.credential) {
+         Err(Rejection::Credential)

@@ -1,0 +1,13 @@
+Breaks: another_audience_or_scope_is_another_exchange
+
+--- a/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
++++ b/crates/builtins/src/plugins/delegator_oauth/cache/key.rs
+@@ -372,7 +372,7 @@
+             name: target_type_name,
+         },
+         audience: payload.target_audience(),
+-        permissions: set(payload.required_permissions()),
++        permissions: Vec::new(),
+         trust_domain: payload.trust_domain(),
+         enforced_by: auth_tag,
+         // Only ever shortens or narrows, so a route that attenuates

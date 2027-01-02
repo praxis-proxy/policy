@@ -1,0 +1,12 @@
+Breaks: a_host_session_is_cleared_when_entries_are_dispatched_directly
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4910,7 +4910,6 @@
+         let executor = snapshot.executor.for_captured_invocation(provenance);
+         self.warn_if_dispatch_has_no_boundary(&snapshot);
+         // As in `dispatch_with_route_pin`: only this engine sets the session.
+-        let extensions = extensions.without_session();
+         if entries.is_empty() {
+             let boxed: Box<dyn PluginPayload> = Box::new(payload);
+             return (

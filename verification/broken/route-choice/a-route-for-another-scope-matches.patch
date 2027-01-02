@@ -1,0 +1,13 @@
+Breaks: a_named_route_fits_the_names_it_covers
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -39,7 +39,7 @@
+     let scoped = match route.meta.as_ref().and_then(|meta| meta.scope.as_deref()) {
+         None => false,
+         Some(scope) if query.scope == Some(scope) => true,
+-        Some(_) => return None,
++        Some(_) => false,
+     };
+     if query.entity_type == ENTITY_HTTP {
+         let selector = route.http.as_ref()?;

@@ -1,0 +1,14 @@
+Breaks: an_accepted_change_reaches_every_later_step_and_the_host
+
+--- a/crates/ppe-core/src/extensions/container.rs
++++ b/crates/ppe-core/src/extensions/container.rs
+@@ -289,6 +289,9 @@
+         let mut metadata = self.metadata.as_deref().cloned().unwrap_or_default();
+         metadata.install(instance, kind, facts)?;
+         self.metadata = Some(Arc::new(metadata));
++        self.http = None;
++        self.security = None;
++        self.custom = None;
+         Ok(())
+     }
+ 

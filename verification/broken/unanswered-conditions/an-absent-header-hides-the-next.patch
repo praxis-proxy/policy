@@ -1,0 +1,19 @@
+Breaks: a_header_under_two_spellings_is_an_error_only_when_read
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -184,9 +184,11 @@
+             AuthenticationCondition::Apl { expression, .. } => {
+                 if let Some(http) = self.http {
+                     for header in condition.request_headers_read().unwrap_or_default() {
+-                        if let Err(ExtractionError::Ambiguous) =
+-                            single_header_ci(&http.request_headers, header)
+-                        {
++                        let found = single_header_ci(&http.request_headers, header);
++                        if matches!(found, Err(ExtractionError::Missing)) {
++                            break;
++                        }
++                        if let Err(ExtractionError::Ambiguous) = found {
+                             return Err(ConditionError::new(format!(
+                                 "the request carries the `{header}` header under more than one \
+                                  spelling"

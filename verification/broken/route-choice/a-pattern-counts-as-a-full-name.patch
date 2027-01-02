@@ -1,0 +1,13 @@
+Breaks: a_named_route_fits_the_names_it_covers
+
+--- a/crates/ppe-core/src/config/route_choice/plumbing.rs
++++ b/crates/ppe-core/src/config/route_choice/plumbing.rs
+@@ -83,7 +83,7 @@
+     }
+     Some(match matcher {
+         StringOrList::Single(p) if p.as_str() == "*" => SelectorFit::AnyName,
+-        StringOrList::Single(p) if p.as_str().contains(['*', '?']) => SelectorFit::Glob,
++        StringOrList::Single(p) if p.as_str().contains('?') => SelectorFit::Glob,
+         StringOrList::List(_) => SelectorFit::NameList,
+         StringOrList::Single(_) => SelectorFit::ExactName,
+     })

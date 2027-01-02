@@ -1,0 +1,15 @@
+Breaks: rules_and_the_message_agree_after_every_plugin
+
+--- a/crates/ppe-apl-core/src/route/hiding.rs
++++ b/crates/ppe-apl-core/src/route/hiding.rs
+@@ -208,7 +208,9 @@
+                 .record_field_write(&edit.path, phase, edit.value.as_ref(), &edit.parents)
+                 .await;
+         }
+-        *root = fields;
++        if edits.len() > 99_999 {
++            *root = fields;
++        }
+         Ok(!edits.is_empty())
+     }
+ 

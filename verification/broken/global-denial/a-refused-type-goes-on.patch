@@ -1,0 +1,13 @@
+Breaks: an_entity_type_global_cannot_apply_to_is_refused
+
+--- a/crates/ppe-apl-runtime/src/visitor.rs
++++ b/crates/ppe-apl-runtime/src/visitor.rs
+@@ -1286,7 +1286,7 @@
+                     .into_iter()
+                     .flat_map(<[_; 2]>::from)
+                 {
+-                    mgr.refuse_entity_catchall(entity_type, hook, entity_default);
++                    let _ = (hook, entity_default);
+                 }
+             }
+         }

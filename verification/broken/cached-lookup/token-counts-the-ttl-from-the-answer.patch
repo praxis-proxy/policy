@@ -1,0 +1,12 @@
+Breaks: the_ttl_counts_from_when_the_directory_was_asked
+
+--- a/crates/builtins/src/token_lookup/cache.rs
++++ b/crates/builtins/src/token_lookup/cache.rs
+@@ -236,6 +236,7 @@
+         // A failure is returned without being remembered: asking again is the
+         // behaviour an operator recovering a directory needs.
+         let answer = self.inner.lookup(presented, services).await?;
++        let (asked_at, asked) = (asked_at.max(self.now_ms()), asked.max(Utc::now()));
+ 
+         let expired = answer
+             .as_ref()

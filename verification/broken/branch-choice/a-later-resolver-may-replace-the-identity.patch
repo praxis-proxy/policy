@@ -1,0 +1,13 @@
+Breaks: a_slot_filled_twice_in_a_list_with_a_group_is_a_collision
+
+--- a/crates/ppe-core/src/identity/conditional.rs
++++ b/crates/ppe-core/src/identity/conditional.rs
+@@ -1143,7 +1143,7 @@
+                 .as_ref()
+                 .and_then(|p| p.as_any().downcast_ref::<IdentityPayload>())
+                 .unwrap_or(before);
+-            if let Some(slot) = before.slots_replaced_by(after).first() {
++            if let Some(slot) = before.slots_replaced_by(before).first() {
+                 Some((
+                     VIOLATION_SLOT_COLLISION,
+                     format!(

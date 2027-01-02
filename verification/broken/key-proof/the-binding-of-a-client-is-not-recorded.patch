@@ -1,0 +1,13 @@
+Breaks: every_role_needs_the_proof_and_records_the_binding
+
+--- a/crates/builtins/src/plugins/identity_jwt/resolver.rs
++++ b/crates/builtins/src/plugins/identity_jwt/resolver.rs
+@@ -1326,7 +1326,7 @@
+             },
+             TokenRole::Client => match self.claim_mapper.map_client(&token_data.claims) {
+                 Some(mut c) => {
+-                    c.key_binding = key_binding;
++                    c.key_binding = key_binding.filter(|_| false);
+                     updated.client = Some(c);
+                 },
+                 None => {

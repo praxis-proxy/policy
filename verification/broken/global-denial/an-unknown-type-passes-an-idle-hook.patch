@@ -1,0 +1,13 @@
+Breaks: an_entity_type_no_policy_applies_to_is_denied
+
+--- a/crates/ppe-core/src/engine.rs
++++ b/crates/ppe-core/src/engine.rs
+@@ -4786,7 +4786,7 @@
+                     refuses_entity_type(config, snapshot, entity_type, entity_name, scope)
+                 })
+             {
+-                Some(RouteResolutionError::UnknownEntityType)
++                None
+             } else {
+                 None
+             };

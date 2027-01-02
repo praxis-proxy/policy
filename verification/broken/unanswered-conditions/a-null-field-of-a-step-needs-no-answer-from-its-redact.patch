@@ -1,0 +1,14 @@
+Breaks: a_redact_without_an_answer_denies_for_a_field_of_any_type
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -2013,6 +2013,9 @@
+         stages: stages.to_vec(),
+     };
+     let rule = (field, &pipeline, fallback_source);
++    if payload.args.get(field).is_some_and(serde_json::Value::is_null) {
++        return EffectOutcome::Continue;
++    }
+     match crate::route::run_field_rule(payload, phase, rule, bag, plugins, taints, modified).await {
+         Ok(()) => EffectOutcome::Continue,
+         Err(decision) => EffectOutcome::Halt(decision),

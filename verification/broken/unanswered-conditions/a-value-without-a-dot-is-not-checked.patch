@@ -1,0 +1,15 @@
+Breaks: a_looked_up_value_with_a_dot_reads_what_the_tree_holds
+
+--- a/crates/ppe-apl-core/src/attributes.rs
++++ b/crates/ppe-apl-core/src/attributes.rs
+@@ -355,7 +355,9 @@
+             out.push('.');
+             let start = out.len();
+             out.push_str(&segment);
+-            looked_up.push(start..out.len());
++            if segment.contains('.') {
++                looked_up.push(start..out.len());
++            }
+             last = inner;
+             rest = after.get(close + 1..)?;
+         }

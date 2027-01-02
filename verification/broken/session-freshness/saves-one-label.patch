@@ -1,0 +1,12 @@
+Breaks: saved_labels_decide_the_next_request_on_another_replica
+
+--- a/crates/ppe-apl-runtime/src/cmf_invoker.rs
++++ b/crates/ppe-apl-runtime/src/cmf_invoker.rs
+@@ -435,6 +435,7 @@
+                     && (session_taints.contains(l.as_str())
+                         || !self.initial_labels.contains(l.as_str()))
+             })
++            .take(1)
+             .cloned()
+             .collect();
+         drop(current); // release the lock before the await

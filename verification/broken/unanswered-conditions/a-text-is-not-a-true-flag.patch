@@ -1,0 +1,12 @@
+Breaks: a_bare_path_that_is_not_a_boolean_denies_the_request
+
+--- a/crates/ppe-apl-core/src/evaluator.rs
++++ b/crates/ppe-apl-core/src/evaluator.rs
+@@ -394,6 +394,7 @@
+     match bag.get(&key) {
+         None => Ok(false),
+         Some(AttributeValue::Bool(value)) => Ok(*value),
++        Some(_) if !key.is_empty() => Ok(false),
+         Some(_) => Err(Unorderable {
+             key: key.into_owned(),
+             why: NOT_A_BOOLEAN,

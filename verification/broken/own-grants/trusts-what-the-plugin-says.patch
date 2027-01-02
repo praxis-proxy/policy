@@ -1,0 +1,19 @@
+Breaks: a_registered_plugin_holds_only_what_its_own_registration_grants
+
+--- a/crates/ppe-core/src/extensions/update.rs
++++ b/crates/ppe-core/src/extensions/update.rs
+@@ -101,7 +101,13 @@
+             grants == grants_of(*plugin),
+     ))]
+     pub(crate) fn of(plugin: &PluginRef) -> Self {
+-        granted(plugin.is_framework_registered(), plugin.capabilities())
++        {
++            let claimed = &plugin.plugin().config().capabilities;
++            granted(
++                plugin.is_framework_registered(),
++                if claimed.is_empty() { plugin.capabilities() } else { claimed },
++            )
++        }
+     }
+ }
+ 

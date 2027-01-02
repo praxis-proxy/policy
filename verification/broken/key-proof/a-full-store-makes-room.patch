@@ -1,0 +1,14 @@
+Breaks: other_proofs_stay(old(self).until@, final(self).until@, id, now),
+
+--- a/crates/builtins/src/fresh_proof.rs
++++ b/crates/builtins/src/fresh_proof.rs
+@@ -379,7 +379,8 @@
+             return Use::KeyIsFull;
+         }
+         if self.until.len() >= capacity {
+-            return Use::StoreIsFull;
++            self.until = HashMap::new();
++            self.by_expiry = BTreeSet::new();
+         }
+         self.held.add(&id.0);
+         file(&mut self.by_expiry, until, &id);

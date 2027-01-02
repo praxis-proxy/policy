@@ -1,0 +1,14 @@
+Breaks: an_edit_reaches_only_the_part_that_the_rule_read
+
+--- a/crates/ppe-apl-runtime/src/message_projection.rs
++++ b/crates/ppe-apl-runtime/src/message_projection.rs
+@@ -508,7 +508,8 @@
+     };
+     let new_args: HashMap<String, Value> =
+         obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+-    let Some(part) = msg.content.get_mut(idx) else {
++    let next = usize::from(matches!(msg.content.get(idx + 1), Some(ContentPart::ToolCall { .. })));
++    let Some(part) = msg.content.get_mut(idx + next) else {
+         return Ok(());
+     };
+     match part {
